@@ -35,6 +35,10 @@ Other scripts the bar uses:
 - **Pin:** the pin button in each popup's header keeps it on every workspace. The icon stands upright when pinned, tilted when not.
 - **Clock timer:** while a timer or stopwatch runs, closing the clock only hides it, so the timer keeps going.
 - **Light/dark:** popups follow `org.gnome.desktop.interface color-scheme`, which `theme-toggle.sh` sets.
+- **Busiest apps (network):** the list adds up to the card's total traffic.
+  - Each app's TCP traffic, read with `ss`. Connections over loopback (localhost) are left out, since they never reach the network.
+  - **System / other users:** connections of root and other users, such as snapd downloading snap updates. Without root, `ss` shows their traffic but not which program owns them.
+  - **Other traffic:** what the card moved beyond the listed apps: UDP (including QUIC, which browsers use a lot), connections that open and close between samples, and packet headers. Hidden below 1 KB/s.
 
 ### How it works
 
