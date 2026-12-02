@@ -1,0 +1,6 @@
+__pycache__/
+display-state
+gammad/gammad
+*.bak*
+*~
+\#*#

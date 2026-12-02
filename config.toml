@@ -1,0 +1,122 @@
+icons_format = "{icon}"
+
+[theme]
+theme = "modern"
+
+[theme.overrides]
+idle_bg = "#323232"
+idle_fg = "#ffffff"
+
+
+[icons]
+icons = "awesome5"
+
+[[block]]
+block = "net"
+format = "$icon {$signal_strength $ssid $frequency $speed_up/$speed_down|Wired connection $speed_up/$speed_down} "
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/network-popup.py toggle"
+[[block.click]]
+button = "right"
+cmd = "~/.config/swaybar/wifi.sh toggle"
+
+# Connected AP BSSID
+[[block]]
+block = "custom"
+command = "[ \"$(nmcli radio wifi)\" = enabled ] && iw dev wlo1 link | awk '/Connected to/{print \"AP \" $3}' || echo 'AP off'"
+interval = 5
+hide_when_empty = true
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/wifi-popup.py toggle"
+update = true
+[[block.click]]
+button = "right"
+cmd = "~/.config/swaybar/wifi.sh toggle"
+update = true
+[[block]]
+block = "bluetooth"
+mac = "D8:DD:5C:23:A3:01"
+format = "$icon $name $percentage"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/bluetooth-popup.py toggle"
+[[block.click]]
+button = "right"
+action = "toggle"
+
+
+[[block]]
+block = "battery"
+format = "$icon $percentage"
+missing_format = "$icon missing"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/battery-popup.py toggle"
+
+# Power draw: platform watts on AC, battery watts unplugged.
+[[block]]
+block = "custom"
+command = "~/.config/swaybar/power.sh"
+interval = 2
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/power-popup.py toggle"
+
+[[block]]
+block = "sound"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/sound-popup.py toggle"
+[[block.click]]
+button = "right"
+action = "toggle_mute"
+
+[[block]]
+block = "memory"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/memory-popup.py toggle"
+
+[[block]]
+block = "temperature"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/temps-popup.py toggle"
+
+
+[[block]] 
+block = "cpu"
+interval = 1
+format = "$icon $utilization"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/cpu-popup.py toggle"
+
+
+[[block]]
+block = "custom"
+command = "~/.config/swaybar/theme-toggle.sh"
+interval = "once"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/theme-toggle.sh toggle"
+update = true
+sync = true
+
+[[block]]
+block = "time"
+interval = 10
+format = "$timestamp.datetime(f:'%a %d/%m %R')"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/clock-popup.py toggle"
+ 
+
+[[block]]
+block = "backlight"
+format = "$icon $brightness"
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/display-popup.py toggle"
