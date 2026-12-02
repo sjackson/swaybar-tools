@@ -5,7 +5,10 @@ Output volume with a live level meter, output device and port picker,
 balance, per-app volume, now-playing media controls (playerctl), and a
 microphone section when one exists. Close with Esc, ✕, or the bar block.
 """
-import atexit
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("sound-popup")  # "toggle": hand the click to popupd before loading GTK
+
 import hashlib
 import json
 import os
@@ -16,7 +19,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from popup_common import GLib, Gtk, GtkLayerShell, Popup, hex_rgb, run
+from popup_common import GLib, Gtk, GtkLayerShell, Popup, add_css, hex_rgb, run, widget_timeout
 
 ART_CACHE = Path.home() / ".cache" / "swaybar-art"
 MAX_ART_BYTES = 5 * 1024 * 1024
@@ -142,8 +145,8 @@ class Meter(Gtk.DrawingArea):
         self.set_size_request(-1, 10)
         self.set_margin_top(6)
         self.connect("draw", self.on_draw)
-        GLib.timeout_add(33, self.tick)
-        atexit.register(self.stop)
+        widget_timeout(self, 33, self.tick)
+        self.connect("destroy", lambda *_: self.stop())
 
     def listen(self, device):
         if device == self.device:
@@ -172,6 +175,7 @@ class Meter(Gtk.DrawingArea):
     def stop(self):
         if self.proc:
             self.proc.kill()
+            self.proc.wait()
             self.proc = None
 
     def tick(self):
@@ -262,17 +266,13 @@ class VolumeRow:
 class SoundPopup(Popup):
     def __init__(self):
         super().__init__("SOUND", "%", "sound-popup", click_to_close=False)
-        from gi.repository import Gdk
-        provider = Gtk.CssProvider()
-        provider.load_from_data(EXTRA_CSS.encode())
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        add_css(EXTRA_CSS)
         self.card.set_size_request(340, -1)
 
         mixer = css_classes(Gtk.Button(label="Mixer", tooltip_text="Open pavucontrol"), "icon", "small")
-        mixer.connect("clicked", lambda *_: (fire("pavucontrol"), Gtk.main_quit()))
+        mixer.connect("clicked", lambda *_: (fire("pavucontrol"), self.close_popup()))
         close = css_classes(Gtk.Button(label="✕", tooltip_text="Close (Esc)"), "icon")
-        close.connect("clicked", lambda *_: Gtk.main_quit())
+        close.connect("clicked", lambda *_: self.close_popup())
         self.header.pack_start(mixer, False, False, 0)
         self.header.pack_start(close, False, False, 0)
 
@@ -333,28 +333,28 @@ class SoundPopup(Popup):
         self.source_dev = None
         self.refresh_queued = False
         self.refresh_audio()
-        threading.Thread(target=self.watch_events, daemon=True).start()
+        self.events = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+        self.on_close(lambda: (self.events.kill(), self.events.wait()))
+        threading.Thread(target=self.watch_events, args=(self.events,), daemon=True).start()
         self.refresh_media()
-        GLib.timeout_add(1000, self.refresh_media)
+        self.timeout_add(1000, self.refresh_media)
 
     def on_key(self, _w, event):
         from gi.repository import Gdk
         if event.keyval == Gdk.KEY_Escape:
-            Gtk.main_quit()
+            self.close_popup()
         return False
 
     # ----- audio state ------------------------------------------------------------
 
-    def watch_events(self):
+    def watch_events(self, proc):
         """Refresh whenever PipeWire reports a change (volume, new stream, device)."""
-        proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
-        atexit.register(proc.kill)
         for line in proc.stdout:
             if "client" in line:
                 continue
-            if not self.refresh_queued:
+            if not self.refresh_queued and not self.closed:
                 self.refresh_queued = True
-                GLib.timeout_add(80, self.refresh_audio)
+                self.timeout_add(80, self.refresh_audio)
 
     def refresh_audio(self):
         self.refresh_queued = False
@@ -530,7 +530,7 @@ class SoundPopup(Popup):
 
     def media(self, action):
         fire("playerctl", action)
-        GLib.timeout_add(250, lambda: self.refresh_media() and False)
+        self.timeout_add(250, lambda: self.refresh_media() and False)
 
     def on_seek(self, scale, _event):
         fire("playerctl", "position", f"{scale.get_value():.0f}")
@@ -595,7 +595,8 @@ class SoundPopup(Popup):
             def fetch():
                 return download_art(url, path)
             threading.Thread(target=lambda: GLib.idle_add(
-                lambda p=fetch(): p and url == self.art_url and self.show_art_file(p)),
+                lambda p=fetch(): p and not self.closed and url == self.art_url
+                and self.show_art_file(p)),
                 daemon=True).start()
 
     def show_art_file(self, path):

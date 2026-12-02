@@ -5,12 +5,15 @@ Lists every access point (by BSSID) sorted by signal. Click one to connect;
 if it needs a password, a field appears under it. Close with Esc, the ✕
 button, or by clicking the bar block again ("toggle" opens/closes it).
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("wifi-popup")  # "toggle": hand the click to popupd before loading GTK
+
 import math
 import re
 import subprocess
-import threading
 
-from popup_common import GLib, Gtk, GtkLayerShell, Popup, run
+from popup_common import Gtk, GtkLayerShell, Popup, run
 
 FIELDS = "IN-USE,BSSID,SSID,SIGNAL,CHAN,FREQ,RATE,SECURITY"
 AUTO_REFRESH_S = 5
@@ -29,11 +32,6 @@ def nmcli(*args, timeout=30, stdin=None):
         return p.returncode == 0, (p.stdout or p.stderr).strip()
     except subprocess.TimeoutExpired:
         return False, "timed out"
-
-
-def background(work, done):
-    """Run work() in a thread, then done(result) on the GTK main loop."""
-    threading.Thread(target=lambda: GLib.idle_add(done, work()), daemon=True).start()
 
 
 def band(mhz):
@@ -93,7 +91,7 @@ class WifiPopup(Popup):
         self.radio_handler = self.radio.connect("notify::active", self.on_radio)
         close = Gtk.Button(label="✕", tooltip_text="Close (Esc)")
         close.get_style_context().add_class("icon")
-        close.connect("clicked", lambda *_: Gtk.main_quit())
+        close.connect("clicked", lambda *_: self.close_popup())
         for w in (refresh, self.radio, close):
             self.header.pack_start(w, False, False, 0)
 
@@ -127,21 +125,21 @@ class WifiPopup(Popup):
         self.connect("key-press-event", self.on_key)
 
         self.refresh("auto")
-        GLib.timeout_add_seconds(AUTO_REFRESH_S, self.auto_refresh)
+        self.timeout_add_seconds(AUTO_REFRESH_S, self.auto_refresh)
 
     # ----- events -----------------------------------------------------------
 
     def on_key(self, _w, event):
         from gi.repository import Gdk
         if event.keyval == Gdk.KEY_Escape:
-            Gtk.main_quit()
+            self.close_popup()
         return False
 
     def on_radio(self, switch, _param):
         state = "on" if switch.get_active() else "off"
         self.total.set_text("Turning on…" if state == "on" else "Turning off…")
-        background(lambda: nmcli("radio", "wifi", state),
-                   lambda _r: GLib.timeout_add_seconds(3 if state == "on" else 0,
+        self.background(lambda: nmcli("radio", "wifi", state),
+                   lambda _r: self.timeout_add_seconds(3 if state == "on" else 0,
                                                        lambda: self.refresh("yes") and False))
 
     def auto_refresh(self):
@@ -152,7 +150,7 @@ class WifiPopup(Popup):
     # ----- list -------------------------------------------------------------
 
     def refresh(self, rescan):
-        background(lambda: scan(rescan), lambda r: self.populate(*r))
+        self.background(lambda: scan(rescan), lambda r: self.populate(*r))
 
     def show_error(self, text):
         self.error.set_text(text)
@@ -256,7 +254,7 @@ class WifiPopup(Popup):
         if password is not None:
             # --ask reads the missing secret from stdin.  Keep it out of argv.
             args.insert(0, "--ask")
-        background(lambda: nmcli(*args, timeout=45,
+        self.background(lambda: nmcli(*args, timeout=45,
                                  stdin=f"{password}\n" if password is not None else None),
                    lambda r: self.connected(ap, ui, password, *r))
 
@@ -268,7 +266,7 @@ class WifiPopup(Popup):
                               f"Connected to {ap['ssid']} ({ap['bssid']})"])
             self.busy = False
             self.total.set_text(ap["ssid"])
-            GLib.timeout_add(600, Gtk.main_quit)
+            self.timeout_add(600, self.close_popup)
             return
         msg = out.split("Error:")[-1].strip() or "Connection failed"
         if ap["sec"]:

@@ -4,6 +4,10 @@
 Live power draw from every meter the laptop exposes, with a one-minute
 history graph per meter. Click the card to close; "toggle" opens/closes it.
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("power-popup")  # "toggle": hand the click to popupd before loading GTK
+
 from pathlib import Path
 
 from popup_common import GLib, Popup, read, run

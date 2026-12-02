@@ -6,16 +6,19 @@ on-demand public IP lookup), health checks (gateway / internet ping, DNS,
 NetworkManager connectivity), VPNs, saved WiFi networks and Docker networks.
 Close with Esc, ✕, or the bar block.
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("network-popup")  # "toggle": hand the click to popupd before loading GTK
+
 import json
 import re
 import socket
 import subprocess
-import threading
 import time
 import urllib.request
 from collections import defaultdict
 
-from popup_common import GLib, Gtk, GtkLayerShell, Popup, Sparkline, read, run
+from popup_common import Gtk, GtkLayerShell, Popup, Sparkline, add_css, read, run
 
 PING_TARGETS = [("Gateway", None), ("Internet", "1.1.1.1")]  # None = default gateway
 DNS_TEST_NAME = "archlinux.org"
@@ -43,11 +46,6 @@ def sh(*cmd, timeout=5):
         return p.returncode == 0, p.stdout.strip() or p.stderr.strip()
     except (subprocess.TimeoutExpired, FileNotFoundError) as e:
         return False, str(e)
-
-
-def background(work, done):
-    threading.Thread(target=lambda: GLib.idle_add(lambda r=work(): done(r) and False),
-                     daemon=True).start()
 
 
 def css_classes(widget, *names):
@@ -143,15 +141,11 @@ def kv_set(grid, key, value):
 class NetworkPopup(Popup):
     def __init__(self):
         super().__init__("NETWORK", "", "network-popup", click_to_close=False)
-        from gi.repository import Gdk
-        provider = Gtk.CssProvider()
-        provider.load_from_data(EXTRA_CSS.encode())
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        add_css(EXTRA_CSS)
         self.card.set_size_request(360, -1)
 
         close = css_classes(Gtk.Button(label="✕", tooltip_text="Close (Esc)"), "icon")
-        close.connect("clicked", lambda *_: Gtk.main_quit())
+        close.connect("clicked", lambda *_: self.close_popup())
         self.header.pack_start(close, False, False, 0)
         ctx = self.total.get_style_context()
         ctx.remove_class("total")
@@ -246,12 +240,12 @@ class NetworkPopup(Popup):
         self.refresh_saved()
         self.refresh_docker()
         self.run_health(check=True)
-        GLib.timeout_add(1000, self.tick)
+        self.timeout_add(1000, self.tick)
 
     def on_key(self, _w, event):
         from gi.repository import Gdk
         if event.keyval == Gdk.KEY_Escape:
-            Gtk.main_quit()
+            self.close_popup()
         return False
 
     # ----- every second -------------------------------------------------------------------
@@ -279,7 +273,7 @@ class NetworkPopup(Popup):
         self.source.set_text(f"↓ {rate(down)}   ↑ {rate(up)}")
 
         if self.ticks % 2 == 0:
-            background(tcp_sockets, self.update_apps)
+            self.background(tcp_sockets, self.update_apps)
         if self.ticks % 2 == 1:
             self.run_health(check=self.ticks % 30 == 1)
         if self.ticks % 10 == 0:
@@ -344,7 +338,7 @@ class NetworkPopup(Popup):
                 h, rem = divmod(max(int(left), 0), 3600)
                 kv_set(self.details, "DHCP lease", f"{h}h {rem // 60:02d}m left")
             return False
-        background(work, done)
+        self.background(work, done)
         return False
 
     def lookup_public(self):
@@ -368,7 +362,7 @@ class NetworkPopup(Popup):
                 org = re.sub(r"^AS\d+\s*", "", d.get("org", ""))
                 self.pub_label.set_text(" · ".join(filter(None, (d.get("ip"), place, org))))
             return False
-        background(work, done)
+        self.background(work, done)
 
     # ----- health ---------------------------------------------------------------------------
 
@@ -408,7 +402,7 @@ class NetworkPopup(Popup):
             ctx.add_class("status-ok" if conn == "full" else "status-bad")
             self.portal_btn.set_visible(conn == "portal")
             return False
-        background(work, done)
+        self.background(work, done)
 
     # ----- VPN and saved networks -----------------------------------------------------------
 
@@ -428,7 +422,7 @@ class NetworkPopup(Popup):
             self.build_saved(wifi)
             self.build_vpns(vpns)
             return False
-        background(work, done)
+        self.background(work, done)
 
     def build_saved(self, wifi):
         for child in self.saved_box.get_children():
@@ -458,7 +452,7 @@ class NetworkPopup(Popup):
                 if time.monotonic() - btn.armed > 3:
                     btn.armed = time.monotonic()
                     btn.set_label("Really?")
-                    GLib.timeout_add(3000, lambda: btn.get_parent() and btn.set_label("Forget") and False)
+                    self.timeout_add(3000, lambda: btn.get_parent() and btn.set_label("Forget") and False)
                     return
                 self.nm_action("con", "delete", u)
             forget.connect("clicked", on_forget)
@@ -497,7 +491,7 @@ class NetworkPopup(Popup):
                 kv_set(self.health, "Last action", f"failed: {out.split('Error:')[-1].strip()}")
             self.refresh_saved()
             return False
-        background(lambda: sh("nmcli", *args, timeout=30), done)
+        self.background(lambda: sh("nmcli", *args, timeout=30), done)
 
     # ----- docker ----------------------------------------------------------------------------
 
@@ -524,7 +518,7 @@ class NetworkPopup(Popup):
                 kv_set(self.docker_grid, name, f"{addr} · {state.lower()}")
             self.docker.set_visible(bool(nets))
             return False
-        background(work, done)
+        self.background(work, done)
 
 
 if __name__ == "__main__":

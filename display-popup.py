@@ -12,6 +12,10 @@ Night light: gammad can follow gammastep's day/night schedule (it asks
 run at the same time — only one program can own the screen colours.
 Close with Esc, ✕, or the bar block. `pkill -x gammad` restores normal colours.
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("display-popup")  # "toggle": hand the click to popupd before loading GTK
+
 import configparser
 import json
 import os
@@ -19,7 +23,7 @@ import signal
 import subprocess
 from pathlib import Path
 
-from popup_common import GLib, Gtk, GtkLayerShell, Popup, read, run
+from popup_common import GLib, Gtk, GtkLayerShell, Popup, add_css, read, run
 
 HERE = Path(__file__).resolve().parent
 GAMMAD = HERE / "gammad" / "gammad"
@@ -165,18 +169,14 @@ class SliderRow:
 class DisplayPopup(Popup):
     def __init__(self):
         super().__init__("DISPLAY", "%", "display-popup", click_to_close=False)
-        from gi.repository import Gdk
-        provider = Gtk.CssProvider()
-        provider.load_from_data(EXTRA_CSS.encode())
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        add_css(EXTRA_CSS)
         self.card.set_size_request(340, -1)
 
         reset = css_classes(Gtk.Button(label="Reset", tooltip_text="Default picture settings"),
                             "icon", "small")
         reset.connect("clicked", lambda *_: self.apply_preset({}))
         close = css_classes(Gtk.Button(label="✕", tooltip_text="Close (Esc)"), "icon")
-        close.connect("clicked", lambda *_: Gtk.main_quit())
+        close.connect("clicked", lambda *_: self.close_popup())
         self.header.pack_start(reset, False, False, 0)
         self.header.pack_start(close, False, False, 0)
 
@@ -239,12 +239,12 @@ class DisplayPopup(Popup):
         if self.state != defaults():
             self.ensure_gammad()
         self.refresh()
-        GLib.timeout_add(1000, self.refresh)
+        self.timeout_add(1000, self.refresh)
 
     def on_key(self, _w, event):
         from gi.repository import Gdk
         if event.keyval == Gdk.KEY_Escape:
-            Gtk.main_quit()
+            self.close_popup()
         return False
 
     # ----- backlight ------------------------------------------------------------------
@@ -394,7 +394,7 @@ class DisplayPopup(Popup):
         pid = gammad_pid()
         if pid and self.state["auto"]:
             os.kill(pid, signal.SIGUSR1)
-            GLib.timeout_add(300, lambda: self.refresh() and False)
+            self.timeout_add(300, lambda: self.refresh() and False)
 
     def show_night_status(self, status):
         if not self.state["auto"]:
@@ -410,7 +410,7 @@ class DisplayPopup(Popup):
     def stop_gammastep(self):
         fire("sh", "-c", "systemctl --user stop gammastep; pkill -x gammastep")
         # Let gammad grab the screen colours again once gammastep has gone.
-        GLib.timeout_add(800, lambda: self.save() and False)
+        self.timeout_add(800, lambda: self.save() and False)
 
 
 if __name__ == "__main__":

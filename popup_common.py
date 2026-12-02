@@ -1,12 +1,18 @@
-"""Shared look and plumbing for the swaybar popups (power, temperatures).
+"""Shared look and plumbing for the swaybar popups.
 
 Each popup is a GTK3 layer-shell card anchored under the bar, top-right.
-Click the card to close it; run the script with "toggle" to open/close.
+All popups live in one resident process (popupd.py), so opening one costs no
+Python or GTK start-up. "<name>-popup.py toggle" asks the daemon to open or
+close it (see popupctl.py); running a popup script with no argument shows it
+in its own process, which is handy for debugging.
+
+Popups are built on open and destroyed on close. Anything a popup starts must
+stop with it: use self.timeout_add() for timers, self.background() for
+threads, and self.on_close() for other cleanup (child processes, D-Bus).
 """
-import os
 import signal
-import subprocess
 import sys
+import threading
 from collections import deque
 from pathlib import Path
 
@@ -25,7 +31,9 @@ STACK_ORDER = ["display-popup", "clock-popup", "cpu-popup", "temps-popup", "memo
                "battery-popup", "bluetooth-popup", "wifi-popup",
                "network-popup"]
 STACK_GAP = 8  # px between popups and from the screen edge
-REGISTRY = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "swaybar-popups"
+
+OPEN = {}   # namespace -> Popup, for every popup that exists (shown or hidden)
+SLOTS = {}  # namespace -> width, for every popup currently on screen
 
 CSS = """
 window { background: transparent; }
@@ -101,14 +109,82 @@ def hex_rgb(colour):
     return tuple(int(colour[i:i + 2], 16) / 255 for i in (0, 2, 4))
 
 
+_palette = {"provider": None, "dark": None, "settings": None, "watching": False}
+
+
+def interface_settings():
+    """org.gnome.desktop.interface (what theme-toggle.sh flips), or None."""
+    if _palette["settings"] is None:
+        from gi.repository import Gio
+        schema = "org.gnome.desktop.interface"
+        if Gio.SettingsSchemaSource.get_default().lookup(schema, True) is None:
+            return None
+        _palette["settings"] = Gio.Settings.new(schema)
+    return _palette["settings"]
+
+
 def dark_mode():
-    try:
-        out = subprocess.run(
-            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-            capture_output=True, text=True, timeout=1).stdout
-        return "dark" in out
-    except Exception:
-        return False
+    settings = interface_settings()
+    return settings is not None and "dark" in settings.get_string("color-scheme")
+
+
+def apply_theme():
+    """Match the current light/dark mode: our palette and GTK's own theme
+    (switches, sliders, scrollbars). GTK does not follow the setting live."""
+    settings = interface_settings()
+    dark = dark_mode()
+    use_palette(dark)
+    gtk = Gtk.Settings.get_default()
+    if settings is not None and settings.get_string("gtk-theme"):
+        gtk.props.gtk_theme_name = settings.get_string("gtk-theme")
+    gtk.props.gtk_application_prefer_dark_theme = dark
+    for popup in list(OPEN.values()):
+        popup.dark = dark
+        popup.queue_draw()
+
+
+def watch_theme():
+    """Restyle open popups when the theme is toggled (the daemon outlives toggles)."""
+    if _palette["watching"]:
+        return
+    _palette["watching"] = True
+    settings = interface_settings()
+    if settings is not None:
+        for key in ("color-scheme", "gtk-theme"):
+            settings.connect(f"changed::{key}", lambda *_: apply_theme())
+_extra_css = set()
+
+
+def use_palette(dark):
+    """Load the base CSS for light or dark mode (shared by all open popups)."""
+    if _palette["dark"] == dark:
+        return
+    if _palette["provider"] is None:
+        _palette["provider"] = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), _palette["provider"], Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    palette = DARK if dark else LIGHT
+    css = "".join(f"@define-color {k} {v};\n" for k, v in palette.items()) + CSS
+    _palette["provider"].load_from_data(css.encode())
+    _palette["dark"] = dark
+
+
+def add_css(css):
+    """Add a popup's extra CSS. Loaded once per process and shared by all popups."""
+    if css in _extra_css:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode())
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+    _extra_css.add(css)
+
+
+def widget_timeout(widget, ms, fn):
+    """GLib.timeout_add that stops for good once widget is destroyed."""
+    alive = [True]
+    widget.connect("destroy", lambda *_: alive.__setitem__(0, False))
+    return GLib.timeout_add(ms, lambda: alive[0] and fn())
 
 
 class Sparkline(Gtk.DrawingArea):
@@ -117,7 +193,6 @@ class Sparkline(Gtk.DrawingArea):
     def __init__(self, colour, dark, lo=None, hi=None):
         super().__init__()
         self.rgb = hex_rgb(colour)
-        self.grid = (1, 1, 1, 0.06) if dark else (0, 0, 0, 0.06)
         self.lo, self.hi = lo, hi
         self.values = deque(maxlen=HISTORY)
         self.set_size_request(-1, 26)
@@ -129,7 +204,8 @@ class Sparkline(Gtk.DrawingArea):
 
     def on_draw(self, _widget, cr):
         w, h = self.get_allocated_width(), self.get_allocated_height()
-        cr.set_source_rgba(*self.grid)
+        # Follows the current mode, so it flips live with the theme.
+        cr.set_source_rgba(*((1, 1, 1, 0.06) if _palette["dark"] else (0, 0, 0, 0.06)))
         cr.rectangle(0, 0, w, h)
         cr.fill()
         vals = list(self.values)
@@ -214,13 +290,16 @@ class Popup(Gtk.Window):
 
     def __init__(self, eyebrow, unit, namespace, click_to_close=True):
         super().__init__()
-        self.dark = dark_mode()
-        palette = DARK if self.dark else LIGHT
-        css = "".join(f"@define-color {k} {v};\n" for k, v in palette.items()) + CSS
-        provider = Gtk.CssProvider()
-        provider.load_from_data(css.encode())
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.closed = False
+        self.close_hooks = []
+        self.namespace = namespace
+        old = OPEN.get(namespace)
+        if old is not None:
+            old.destroy_popup()
+        OPEN[namespace] = self
+        watch_theme()
+        apply_theme()
+        self.dark = _palette["dark"]
 
         # Transparent window so the card's rounded corners show.
         visual = self.get_screen().get_rgba_visual()
@@ -239,7 +318,6 @@ class Popup(Gtk.Window):
         self.width = 0
         self.reflow()
         self.connect("size-allocate", self.on_size)
-        GLib.timeout_add(200, self.reflow)
 
         self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.card.get_style_context().add_class("card")
@@ -272,7 +350,7 @@ class Popup(Gtk.Window):
         events = Gtk.EventBox()
         events.add(self.card)
         if click_to_close:
-            events.connect("button-press-event", lambda *_: Gtk.main_quit())
+            events.connect("button-press-event", lambda *_: self.close_popup())
         self.add(events)
 
     # ----- side-by-side stacking ---------------------------------------------
@@ -280,19 +358,32 @@ class Popup(Gtk.Window):
     def on_size(self, _w, alloc):
         if alloc.width != self.width:
             self.width = alloc.width
-            self.claim_slot()
+            if not self.hidden:
+                self.claim_slot()
 
     def claim_slot(self):
-        REGISTRY.mkdir(exist_ok=True)
-        (REGISTRY / self.namespace).write_text(f"{os.getpid()} {self.width}")
+        SLOTS[self.namespace] = self.width
+        reflow_all()
 
     def release_slot(self):
-        slot = REGISTRY / self.namespace
-        if (read(slot) or "").split()[:1] == [str(os.getpid())]:
-            slot.unlink()
+        if SLOTS.pop(self.namespace, None) is not None:
+            reflow_all()
 
-    # Persistent popups (run(..., persistent=True)) hide instead of quitting,
-    # so background work like a timer keeps going.
+    def reflow(self):
+        """Shift left by the widths of open popups that sit to our right."""
+        mine = STACK_ORDER.index(self.namespace) if self.namespace in STACK_ORDER else 0
+        offset = STACK_GAP
+        for other in STACK_ORDER[:mine]:
+            if other in SLOTS:
+                offset += SLOTS[other] + STACK_GAP
+        if offset != self.right_margin:
+            self.right_margin = offset
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, offset)
+
+    # ----- showing, hiding, closing ------------------------------------------
+
+    # Popups that must outlive their window (the clock's timer) hide instead
+    # of closing: override close_popup() to call hide_popup().
     hidden = False
 
     def hide_popup(self):
@@ -311,29 +402,49 @@ class Popup(Gtk.Window):
             self.close_popup()
         else:
             self.show_popup()
-        return True
 
     def close_popup(self):
-        Gtk.main_quit()
+        """Close button, Esc, the bar block. Override to hide instead."""
+        self.destroy_popup()
+
+    def destroy_popup(self):
+        """Tear the popup down for good: stop its timers, threads and helpers."""
+        if self.closed:
+            return
+        self.closed = True
+        if OPEN.get(self.namespace) is self:
+            del OPEN[self.namespace]
+        self.hide()
+        self.release_slot()
+        for hook in reversed(self.close_hooks):
+            try:
+                hook()
+            except Exception as e:  # one failing hook must not skip the rest
+                print(f"{self.namespace}: close hook failed: {e!r}", file=sys.stderr)
+        self.destroy()
+
+    def on_close(self, fn):
+        """Run fn when the popup is destroyed (kill child processes, unregister...)."""
+        self.close_hooks.append(fn)
+
+    def timeout_add(self, ms, fn):
+        """GLib.timeout_add that stops when the popup is closed."""
+        return GLib.timeout_add(ms, lambda: not self.closed and fn())
+
+    def timeout_add_seconds(self, seconds, fn):
+        return GLib.timeout_add_seconds(seconds, lambda: not self.closed and fn())
+
+    def background(self, work, done):
+        """Run work() in a thread, then done(result) on the GTK main loop,
+        unless the popup was closed in the meantime."""
+        def finish(result):
+            if not self.closed:
+                done(result)
+            return False
+        threading.Thread(target=lambda: GLib.idle_add(finish, work()), daemon=True).start()
 
     def after_show(self):
         """Hook: runs once the window is shown (show_all re-shows hidden widgets)."""
-
-    def reflow(self):
-        """Shift left by the widths of open popups that sit to our right."""
-        mine = STACK_ORDER.index(self.namespace) if self.namespace in STACK_ORDER else 0
-        offset = STACK_GAP
-        for other in STACK_ORDER[:mine]:
-            try:
-                pid, width = map(int, (REGISTRY / other).read_text().split())
-                os.kill(pid, 0)  # still running?
-            except (OSError, ValueError):
-                continue
-            offset += width + STACK_GAP
-        if offset != self.right_margin:
-            self.right_margin = offset
-            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, offset)
-        return True
 
     def section(self, title):
         label = Gtk.Label(label=title.upper(), xalign=0)
@@ -349,42 +460,46 @@ class Popup(Gtk.Window):
         hint.get_style_context().add_class("hint")
         self.card.pack_start(hint, False, False, 0)
         if refresh:
-            GLib.timeout_add(1000, self.update)
+            self.timeout_add(1000, self.update)
 
     def update(self):
         raise NotImplementedError
 
 
-def run(popup_class, name, persistent=False):
-    """Entry point: "toggle" opens or closes the popup, no argument runs it.
+def unix_signal_add(sig, fn):
+    try:  # PyGObject >= 3.52 moved it
+        from gi.repository import GLibUnix
+        return GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, fn)
+    except ImportError:
+        return GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, fn)
 
-    persistent: toggle shows/hides the running process (SIGUSR1) instead of
-    killing it; the popup decides in close_popup() whether to quit or hide.
-    """
-    pidfile = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"{name}.pid"
-    if sys.argv[1:] == ["toggle"]:
-        try:
-            os.kill(int(pidfile.read_text()), signal.SIGUSR1 if persistent else signal.SIGTERM)
-            if persistent:
-                return
-            pidfile.unlink(missing_ok=True)
-            return
-        except (OSError, ValueError):
-            pass
-        subprocess.Popen([sys.executable, sys.argv[0]], start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
 
-    pidfile.write_text(str(os.getpid()))
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
+def reflow_all():
+    for popup in list(OPEN.values()):
+        popup.reflow()
+
+
+def open_popup(popup_class):
+    """Build a popup and put it on screen. Returns the window."""
     win = popup_class()
-    win.connect("destroy", Gtk.main_quit)
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, win.toggle_visibility)
     win.show_all()
     win.after_show()
-    try:
-        Gtk.main()
-    finally:
-        if read(pidfile) == str(os.getpid()):
-            pidfile.unlink()
-        win.release_slot()
+    return win
+
+
+def run(popup_class, name):
+    """Entry point of a popup script.
+
+    "toggle": ask the daemon to open/close it (normally done before this module
+    is even imported, see the top of each popup script). No argument: show the
+    popup in this process, for debugging; it exits when the popup closes.
+    """
+    if sys.argv[1:] == ["toggle"]:
+        import popupctl
+        popupctl.main(["toggle", name])
+        return
+    win = open_popup(popup_class)
+    win.connect("destroy", Gtk.main_quit)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        unix_signal_add(sig, lambda: win.destroy_popup() or False)
+    Gtk.main()

@@ -5,6 +5,10 @@ Charge, time left, health against design capacity, live rate/charge/voltage
 graphs, and controls for the charge mode and custom charge limits.
 Close with Esc, the ✕ button, or by clicking the bar block again.
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("battery-popup")  # "toggle": hand the click to popupd before loading GTK
+
 from pathlib import Path
 
 from popup_common import GLib, Gtk, GtkLayerShell, Popup, hex_rgb, read, run
@@ -120,7 +124,7 @@ class BatteryPopup(Popup):
 
         close = Gtk.Button(label="✕", tooltip_text="Close (Esc)")
         close.get_style_context().add_class("icon")
-        close.connect("clicked", lambda *_: Gtk.main_quit())
+        close.connect("clicked", lambda *_: self.close_popup())
         self.header.pack_start(close, False, False, 0)
 
         # Capacity bar against design capacity.
@@ -277,7 +281,7 @@ class BatteryPopup(Popup):
     def on_key(self, _w, event):
         from gi.repository import Gdk
         if event.keyval == Gdk.KEY_Escape:
-            Gtk.main_quit()
+            self.close_popup()
         return False
 
     # ----- live readings ----------------------------------------------------

@@ -6,6 +6,10 @@ sunrise/sunset, system time status, and a timer and stopwatch.
 Close with Esc, the ✕ button, or by clicking the bar clock again. While the
 timer or stopwatch is running, closing only hides the popup so they keep going.
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("clock-popup")  # "toggle": hand the click to popupd before loading GTK
+
 import calendar
 import math
 import os
@@ -14,7 +18,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from popup_common import GLib, Gtk, GtkLayerShell, Popup, hex_rgb, read, run
+from popup_common import Gtk, GtkLayerShell, Popup, add_css, hex_rgb, read, run
 
 # Sunrise/sunset location (London). Change to your own lat/lon if needed.
 HOME = ("London", 51.5074, -0.1278)
@@ -163,11 +167,7 @@ class DayBar(Gtk.DrawingArea):
 class ClockPopup(Popup):
     def __init__(self):
         super().__init__("", "", "clock-popup", click_to_close=False)
-        from gi.repository import Gdk
-        provider = Gtk.CssProvider()
-        provider.load_from_data(EXTRA_CSS.encode())
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        add_css(EXTRA_CSS)
 
         self.tz = local_zone()
         self.card.set_size_request(340, -1)
@@ -197,8 +197,8 @@ class ClockPopup(Popup):
 
         self.slow_tick()
         self.fast_tick()
-        GLib.timeout_add(100, self.fast_tick)
-        GLib.timeout_add(1000, self.slow_tick)
+        self.timeout_add(100, self.fast_tick)
+        self.timeout_add(1000, self.slow_tick)
 
     # ----- calendar ---------------------------------------------------------------
 
@@ -459,7 +459,7 @@ class ClockPopup(Popup):
         if self.timer_running() or self.sw_start:
             self.hide_popup()
         else:
-            Gtk.main_quit()
+            self.destroy_popup()
 
     def on_key(self, _w, event):
         from gi.repository import Gdk
@@ -486,7 +486,8 @@ class ClockPopup(Popup):
 
         # Hidden with nothing running any more: quit.
         if self.hidden and not (self.timer_running() or self.sw_start):
-            Gtk.main_quit()
+            self.destroy_popup()
+            return False
         return True
 
     def slow_tick(self):
@@ -558,4 +559,4 @@ class ClockPopup(Popup):
 
 
 if __name__ == "__main__":
-    run(ClockPopup, "clock-popup", persistent=True)
+    run(ClockPopup, "clock-popup")

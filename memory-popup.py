@@ -5,6 +5,10 @@ Used / cache / free breakdown, one-minute graphs for used memory, cache and
 swap, and the programs using the most memory. Click the card to close;
 "toggle" opens/closes it.
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("memory-popup")  # "toggle": hand the click to popupd before loading GTK
+
 import os
 from collections import defaultdict
 

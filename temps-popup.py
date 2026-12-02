@@ -5,6 +5,10 @@ CPU package and per-core temperatures, NVMe and WiFi temperatures and fan
 speed, each with a one-minute history graph. Click the card to close;
 "toggle" opens/closes it.
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("temps-popup")  # "toggle": hand the click to popupd before loading GTK
+
 from pathlib import Path
 
 from popup_common import Popup, read, run

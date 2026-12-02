@@ -5,10 +5,13 @@ Radio switch, paired devices (connect/disconnect, battery, trust, forget),
 and scan-and-pair for new devices, including PIN / passkey prompts.
 Talks to BlueZ over D-Bus. Close with Esc, ✕, or the bar block.
 """
-import atexit
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("bluetooth-popup")  # "toggle": hand the click to popupd before loading GTK
+
 import time
 
-from popup_common import GLib, Gtk, GtkLayerShell, Popup, hex_rgb, run
+from popup_common import GLib, Gtk, GtkLayerShell, Popup, add_css, hex_rgb, run
 from gi.repository import Gio  # noqa: E402
 
 BUS = "org.bluez"
@@ -219,11 +222,7 @@ class NearbyRow:
 class BluetoothPopup(Popup):
     def __init__(self):
         super().__init__("BLUETOOTH", "", "bluetooth-popup", click_to_close=False)
-        from gi.repository import Gdk
-        provider = Gtk.CssProvider()
-        provider.load_from_data(EXTRA_CSS.encode())
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        add_css(EXTRA_CSS)
         self.card.set_size_request(350, -1)
         self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         self.adapter = None
@@ -231,7 +230,7 @@ class BluetoothPopup(Popup):
         self.radio = Gtk.Switch(valign=Gtk.Align.CENTER, tooltip_text="Bluetooth radio")
         self.radio_handler = self.radio.connect("notify::active", self.on_radio)
         close = css_classes(Gtk.Button(label="✕", tooltip_text="Close (Esc)"), "icon")
-        close.connect("clicked", lambda *_: Gtk.main_quit())
+        close.connect("clicked", lambda *_: self.close_popup())
         self.header.pack_start(self.radio, False, False, 0)
         self.header.pack_start(close, False, False, 0)
 
@@ -288,14 +287,14 @@ class BluetoothPopup(Popup):
         self.finish("Esc to close", refresh=False)
         GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
         self.connect("key-press-event", self.on_key)
-        atexit.register(self.cleanup)
+        self.on_close(self.cleanup)
 
         self.register_agent()
-        self.bus.signal_subscribe(BUS, None, None, None, None, Gio.DBusSignalFlags.NONE,
-                                  lambda *_: self.refresh_soon())
+        self.subscription = self.bus.signal_subscribe(
+            BUS, None, None, None, None, Gio.DBusSignalFlags.NONE, lambda *_: self.refresh_soon())
         self.refresh_queued = False
         self.refresh()
-        GLib.timeout_add(1000, self.tick)
+        self.timeout_add(1000, self.tick)
 
     # ----- D-Bus helpers ------------------------------------------------------------
 
@@ -336,7 +335,7 @@ class BluetoothPopup(Popup):
     def refresh_soon(self):
         if not self.refresh_queued:
             self.refresh_queued = True
-            GLib.timeout_add(150, self.refresh)
+            self.timeout_add(150, self.refresh)
 
     def refresh(self):
         self.refresh_queued = False
@@ -609,11 +608,18 @@ class BluetoothPopup(Popup):
     def on_key(self, _w, event):
         from gi.repository import Gdk
         if event.keyval == Gdk.KEY_Escape:
-            Gtk.main_quit()
+            self.close_popup()
         return False
 
     def cleanup(self):
-        """On exit: stop scanning, restore Pairable, unregister the agent."""
+        """On close: stop scanning, restore Pairable, unregister the agent."""
+        if getattr(self, "subscription", None):
+            self.bus.signal_unsubscribe(self.subscription)
+        if self.pending:
+            self.pending.return_dbus_error("org.bluez.Error.Canceled", "Canceled")
+            self.pending = None
+        if getattr(self, "agent_id", None):
+            self.bus.unregister_object(self.agent_id)
         calls = [("/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent",
                   GLib.Variant("(o)", (AGENT_PATH,)))]
         if self.adapter and self.scanning:

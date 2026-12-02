@@ -5,6 +5,10 @@ Overall usage with a one-minute graph, a small graph per thread with its
 clock speed, and the busiest processes. Click the card to close; "toggle"
 opens/closes it.
 """
+if __name__ == "__main__":
+    import popupctl
+    popupctl.fast_path("cpu-popup")  # "toggle": hand the click to popupd before loading GTK
+
 import os
 from pathlib import Path
 
