@@ -88,8 +88,19 @@ def iface_bytes(iface):
     return 0, 0
 
 
+# Sockets of root and other users: ss shows their byte counts but, without
+# root, not which process owns them (snapd's downloads, for example).
+OTHERS = "System / other users"
+# What the network card moved beyond the listed apps: UDP (QUIC, DNS, video
+# calls), connections that opened and closed between samples, packet headers.
+OTHER_TRAFFIC = "Other traffic"
+OTHER_MIN = 1000  # B/s, both directions together; below this the row hides
+LOOPBACK = ("127.", "[::1]", "[::ffff:127.")
+
+
 def tcp_sockets():
-    """{(local, peer): (app, sent, received)} for TCP sockets of your own processes."""
+    """{(local, peer): (app, sent, received)} for established TCP sockets.
+    Loopback connections are left out: they never reach the network."""
     ok, out = sh("ss", "-tinpH", "state", "established")
     sockets = {}
     if not ok:
@@ -99,9 +110,11 @@ def tcp_sockets():
         if not line.startswith(("\t", " ")):
             f = line.split()
             m = re.search(r'users:\(\("([^"]+)"', line)
-            head = ((f[2], f[3]), m.group(1) if m else None) if len(f) >= 4 else None
+            head = ((f[2], f[3]), m.group(1) if m else OTHERS) if len(f) >= 4 else None
+            if head and head[0][0].startswith(LOOPBACK):
+                head = None
             continue
-        if head and head[1]:
+        if head:
             sent = re.search(r"bytes_acked:(\d+)", line)
             recv = re.search(r"bytes_received:(\d+)", line)
             sockets[head[0]] = (head[1], int(sent.group(1)) if sent else 0,
@@ -156,6 +169,7 @@ class NetworkPopup(Popup):
         self.start_bytes = self.prev_bytes
         self.prev_time = time.monotonic()
         self.prev_sockets = {}
+        self.prev_sample = None  # (time, interface bytes) when prev_sockets was taken
         self.ticks = 0
 
         # Traffic.
@@ -167,7 +181,7 @@ class NetworkPopup(Popup):
         self.apps = Gtk.Grid(column_spacing=8, row_spacing=3)
         self.apps.set_margin_top(6)
         self.app_labels = []
-        for r in range(TOP_APPS):
+        for r in range(TOP_APPS + 1):  # + the "Other traffic" row
             name = css_classes(Gtk.Label(xalign=0, hexpand=True, ellipsize=3), "row-name")
             dn = css_classes(Gtk.Label(xalign=1), "kv-val")
             upl = css_classes(Gtk.Label(xalign=1), "kv-val")
@@ -181,7 +195,8 @@ class NetworkPopup(Popup):
                 w.show()
                 w.set_no_show_all(True)
         self.card.pack_start(self.apps, False, False, 0)
-        note = css_classes(Gtk.Label(label="TCP traffic of your own apps (↓ / ↑)", xalign=0), "note")
+        note = css_classes(Gtk.Label(label="TCP per app (↓ / ↑); other traffic is UDP and QUIC, "
+                                    "brief connections and packet headers", xalign=0, wrap=True), "note")
         self.card.pack_start(note, False, False, 0)
 
         # Connection details.
@@ -235,7 +250,7 @@ class NetworkPopup(Popup):
         GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
         self.connect("key-press-event", self.on_key)
 
-        self.prev_sockets = tcp_sockets()
+        self.prev_sockets = self.sample_sockets()[2]
         self.refresh_details()
         self.refresh_saved()
         self.refresh_docker()
@@ -256,6 +271,7 @@ class NetworkPopup(Popup):
         if iface != self.iface:
             self.iface, self.gateway = iface, gw
             self.prev_bytes = self.start_bytes = iface_bytes(iface) if iface else (0, 0)
+            self.prev_sample = None  # the interface byte counts no longer compare
             self.refresh_details()
         now = time.monotonic()
         dt = max(now - self.prev_time, 1e-3)
@@ -273,7 +289,7 @@ class NetworkPopup(Popup):
         self.source.set_text(f"↓ {rate(down)}   ↑ {rate(up)}")
 
         if self.ticks % 2 == 0:
-            self.background(tcp_sockets, self.update_apps)
+            self.background(self.sample_sockets, self.update_apps)
         if self.ticks % 2 == 1:
             self.run_health(check=self.ticks % 30 == 1)
         if self.ticks % 10 == 0:
@@ -282,7 +298,14 @@ class NetworkPopup(Popup):
             self.refresh_saved()
         return True
 
-    def update_apps(self, sockets):
+    def sample_sockets(self):
+        """(time, interface bytes, sockets), taken together so they compare."""
+        iface = self.iface
+        return time.monotonic(), iface_bytes(iface) if iface else (0, 0), tcp_sockets()
+
+    def update_apps(self, sample):
+        when, nic, sockets = sample
+        prev, self.prev_sample = self.prev_sample, (when, nic)
         per_app = defaultdict(lambda: [0, 0])
         for key, (app, sent, recv) in sockets.items():
             # Sockets opened since the last sample count in full.
@@ -291,13 +314,20 @@ class NetworkPopup(Popup):
             per_app[app][1] += max(sent - before[1], 0)
         self.prev_sockets = sockets
         top = sorted(per_app.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))
-        top = [t for t in top if sum(t[1]) > 0][:TOP_APPS]
+        top = [(app, rcv, snd) for app, (rcv, snd) in top if rcv + snd > 0][:TOP_APPS]
+        elapsed = when - prev[0] if prev else 2.0
+        if prev:
+            # Whatever the card moved that the listed apps don't explain.
+            other = (max(nic[0] - prev[1][0] - sum(t[1] for t in top), 0),
+                     max(nic[1] - prev[1][1] - sum(t[2] for t in top), 0))
+            if sum(other) >= OTHER_MIN * elapsed:
+                top.append((OTHER_TRAFFIC, *other))
         for i, (name_l, dn_l, up_l) in enumerate(self.app_labels):
             if i < len(top):
-                app, (rcv, snd) = top[i]
+                app, rcv, snd = top[i]
                 name_l.set_text(app)
-                dn_l.set_text(f"↓ {rate(rcv / 2)}")
-                up_l.set_text(f"↑ {rate(snd / 2)}")
+                dn_l.set_text(f"↓ {rate(rcv / elapsed)}")
+                up_l.set_text(f"↑ {rate(snd / elapsed)}")
             else:
                 name_l.set_text("Nothing busy" if i == 0 and not top else "")
                 dn_l.set_text("")
