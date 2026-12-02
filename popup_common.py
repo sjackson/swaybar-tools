@@ -385,6 +385,40 @@ class Sparkline(Gtk.DrawingArea):
         cr.stroke()
 
 
+class PinIcon(Gtk.DrawingArea):
+    """Push-pin in the text colour: tilted when loose, upright when pinned."""
+
+    def __init__(self, button):
+        super().__init__()
+        self.button = button
+        self.set_size_request(16, 16)
+        self.set_valign(Gtk.Align.CENTER)
+        self.connect("draw", self.on_draw)
+
+    def on_draw(self, _widget, cr):
+        w, h = self.get_allocated_width(), self.get_allocated_height()
+        colour = self.get_style_context().get_color(self.get_state_flags())
+        cr.set_source_rgba(colour.red, colour.green, colour.blue, colour.alpha)
+        cr.translate(w / 2, h / 2)
+        pinned = self.button.get_active()
+        if not pinned:
+            cr.rotate(0.785)  # 45 degrees: lying loose
+        cr.translate(-8, -8)
+        # Head, body flaring to a collar, and the needle (16 px grid).
+        cr.rectangle(4, 0, 8, 2)
+        for x, y in ((5.2, 2), (10.8, 2), (10.3, 5.6), (13, 9.5), (3, 9.5), (5.7, 5.6)):
+            cr.line_to(x, y)
+        cr.close_path()
+        cr.move_to(7.2, 9.5)
+        for x, y in ((8.8, 9.5), (8.8, 14.5), (8, 16), (7.2, 14.5)):
+            cr.line_to(x, y)
+        cr.close_path()
+        cr.fill()
+        if pinned:  # where the needle meets the card
+            cr.rectangle(5, 15.2, 6, 0.8)
+            cr.fill()
+
+
 class Row:
     """Coloured dot, name, description, value on the right, history graph below."""
 
@@ -476,7 +510,7 @@ class Popup(Gtk.Window):
         label.get_style_context().add_class("eyebrow")
         self.header.pack_start(label, True, True, 0)
         self.pin = Gtk.ToggleButton(tooltip_text="Pin: show on every workspace")
-        self.pin.add(Gtk.Image.new_from_icon_name("view-pin-symbolic", Gtk.IconSize.BUTTON))
+        self.pin.add(PinIcon(self.pin))
         for cls in ("icon", "pin"):
             self.pin.get_style_context().add_class(cls)
         self.pin.connect("toggled", self.on_pin)
@@ -515,6 +549,7 @@ class Popup(Gtk.Window):
     # ----- workspaces and pinning ---------------------------------------------
 
     def on_pin(self, button):
+        button.get_child().queue_draw()
         if not button.get_active():
             # Unpinned: stay on the workspace we are looking at now.
             self.workspace = sway().focused()
