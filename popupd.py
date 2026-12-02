@@ -24,8 +24,17 @@ listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
     listener.bind(popupctl.ADDRESS)
 except OSError:
-    print("popupd already running", file=sys.stderr)
-    sys.exit(0)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.connect(popupctl.ADDRESS)
+            owner = popupctl.peer_uid(probe)
+    except OSError:
+        owner = None
+    if owner == os.getuid():
+        print("popupd already running", file=sys.stderr)
+    else:
+        print(f"popupd: socket name taken by uid {owner}, not starting", file=sys.stderr)
+    sys.exit(0 if owner == os.getuid() else 1)
 listener.listen(16)
 
 import importlib.util  # noqa: E402
@@ -91,7 +100,7 @@ def on_connect(_fd, _condition):
         toggle(words[1])
     elif words == ["quit"]:
         quit_daemon()
-    else:
+    elif words:  # empty: a client or second daemon only checking who we are
         print(f"popupd: ignoring {words!r}", file=sys.stderr)
     return True
 

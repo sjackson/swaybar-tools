@@ -18,9 +18,23 @@ LOG = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "swaybar-popupd.lo
 START_TIMEOUT = 5  # seconds to wait for a freshly started daemon
 
 
+class Squatted(Exception):
+    """Another user holds the daemon's socket name."""
+
+
+def peer_uid(sock):
+    import struct
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", creds)[1]
+
+
 def send(words):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.connect(ADDRESS)
+        # Abstract socket names are not protected by file permissions: make
+        # sure the listener is ours before telling it anything.
+        if peer_uid(s) != os.getuid():
+            raise Squatted
         s.sendall(" ".join(words).encode() + b"\n")
 
 
@@ -39,6 +53,15 @@ def main(argv):
     if not (len(argv) == 2 and argv[0] == "toggle" or argv == ["quit"]):
         print(__doc__.strip(), file=sys.stderr)
         return 2
+    try:
+        return main_unchecked(argv)
+    except Squatted:
+        print(f"popupd socket {ADDRESS[1:]!r} is held by another user; refusing",
+              file=sys.stderr)
+        return 1
+
+
+def main_unchecked(argv):
     try:
         send(argv)
         return 0
