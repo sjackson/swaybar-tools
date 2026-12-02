@@ -89,12 +89,14 @@ window { background: transparent; }
 .card scale value { color: @fg; font-size: 11px; }
 .note { font-size: 10px; color: @dim; }
 """
-LIGHT = {"bg": "#fbfbfb", "fg": "#1f2328", "dim": "#6b7280", "border": "#dcdcdc",
-         "warm": "#b45309", "hot": "#dc2626",
-         "hover": "#ececec", "field": "#ffffff", "accent": "#2563eb"}
-DARK = {"bg": "#1e1f22", "fg": "#e6e6e6", "dim": "#9aa0a6", "border": "#34363a",
-        "warm": "#fbbf24", "hot": "#f87171",
-        "hover": "#2a2c30", "field": "#16171a", "accent": "#3b82f6"}
+# Light card matches the bar (theme-toggle.sh); the dark card is a lighter,
+# raised surface so it stands out from the bar and dark windows.
+LIGHT = {"bg": "#e8e8e8", "fg": "#161616", "dim": "#424242", "border": "#a6a6a6",
+         "warm": "#9a3412", "hot": "#b91c1c",
+         "hover": "#d6d6d6", "field": "#f7f7f7", "accent": "#1d4ed8"}
+DARK = {"bg": "#444444", "fg": "#ffffff", "dim": "#dadada", "border": "#767676",
+        "warm": "#fde68a", "hot": "#fecaca",
+        "hover": "#525252", "field": "#363636", "accent": "#2563eb"}
 
 
 def read(path, default=None):
@@ -205,7 +207,7 @@ class Sparkline(Gtk.DrawingArea):
     def on_draw(self, _widget, cr):
         w, h = self.get_allocated_width(), self.get_allocated_height()
         # Follows the current mode, so it flips live with the theme.
-        cr.set_source_rgba(*((1, 1, 1, 0.06) if _palette["dark"] else (0, 0, 0, 0.06)))
+        cr.set_source_rgba(*((1, 1, 1, 0.10) if _palette["dark"] else (0, 0, 0, 0.08)))
         cr.rectangle(0, 0, w, h)
         cr.fill()
         vals = list(self.values)
