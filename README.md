@@ -1,0 +1,144 @@
+# swaybar popups
+
+Click a block on the sway bar and a card drops down under it with the detail
+behind the number: graphs, device lists, controls. The bar itself is
+[i3status-rust](https://github.com/greshake/i3status-rust); the popups are
+small GTK3 layer-shell windows written in Python.
+
+## The popups
+
+| Bar block | Popup | What it shows |
+|---|---|---|
+| net | `network-popup.py` | Live traffic graphs and totals, busiest apps, connection details, public IP on demand, health checks (gateway and internet ping, DNS, NetworkManager connectivity), VPNs, saved WiFi networks, Docker networks |
+| AP | `wifi-popup.py` | Every access point by BSSID, sorted by signal. Click one to connect; a password field appears if needed |
+| bluetooth | `bluetooth-popup.py` | Radio switch, paired devices (connect, battery, trust, forget), scan and pair with PIN/passkey prompts. Talks to BlueZ over D-Bus |
+| battery | `battery-popup.py` | Charge, time left, health against design capacity, rate/charge/voltage graphs, charge mode and charge limits |
+| power | `power-popup.py` | Power draw from every meter the laptop exposes (RAPL platform, package, cores, graphics, memory, battery), with history graphs |
+| sound | `sound-popup.py` | Volume with a live level meter, output device and port, balance, per-app volume, now-playing controls, microphone |
+| memory | `memory-popup.py` | Used / cache / free, graphs for used, cache and swap, the programs using the most memory |
+| temperature | `temps-popup.py` | CPU package and per-core temperatures, NVMe, WiFi, fan speed, with history graphs |
+| cpu | `cpu-popup.py` | Overall usage graph, a small graph per thread with its clock speed, the busiest processes |
+| time | `clock-popup.py` | Time and date, month calendar with week numbers, world clocks, sunrise/sunset, time sync status, timer and stopwatch |
+| backlight | `display-popup.py` | Brightness, plus contrast, gamma, colour temperature, extra dimming, invert and night light, applied by `gammad` |
+
+Other scripts the bar uses:
+
+- `power.sh`: the power-draw block (RAPL on AC, battery current × voltage unplugged).
+- `wifi.sh`: `toggle` turns the WiFi radio on or off (right-click on net/AP); `menu` picks an access point from a wofi list.
+- `theme-toggle.sh`: the light/dark block. Flips GTK, Qt (qt5ct) and the bar colours; open popups follow live.
+
+### Using them
+
+- **Open / close:** click the bar block. Esc or ✕ also closes. The CPU, memory, temps and power cards close when you click anywhere on them.
+- **Several at once:** open popups sit side by side under the bar in the same order as their blocks.
+- **Workspaces:** a popup belongs to the workspace you opened it on. It hides when you switch away and comes back when you return. Click its bar block on another workspace to bring it there.
+- **Pin:** the pin button in each popup's header keeps it on every workspace. The icon stands upright when pinned, tilted when not.
+- **Clock timer:** while a timer or stopwatch runs, closing the clock only hides it, so the timer keeps going.
+- **Light/dark:** popups follow `org.gnome.desktop.interface color-scheme`, which `theme-toggle.sh` sets.
+
+### How it works
+
+All popups run in one resident process, `popupd.py`, so a click opens a popup
+in milliseconds instead of waiting for Python and GTK to start. The bar runs
+`<name>-popup.py toggle`, which hands the click to the daemon over a unix
+socket (`popupctl.py`) without loading GTK, and starts the daemon if it is not
+running. No sway config is needed for the daemon.
+
+Shared look and plumbing (cards, graphs, stacking, theming, workspace
+tracking over sway IPC) is in `popup_common.py`.
+
+`gammad/` is a small C daemon that holds a gamma ramp on every output through
+`wlr-gamma-control`, for the display popup's picture settings. It keeps
+running after the popup closes. Settings are saved in `display-state`.
+
+## Install
+
+Arch Linux package names; other distros have the same tools under similar names.
+
+### 1. Dependencies
+
+Required:
+
+```sh
+sudo pacman -S sway i3status-rust python-gobject gtk3 gtk-layer-shell \
+    ttf-font-awesome networkmanager iw bluez libpulse playerctl \
+    brightnessctl libnotify iproute2 iputils
+```
+
+Optional:
+
+| Package | Used for |
+|---|---|
+| `pavucontrol` | mixer button in the sound popup |
+| `wofi` | `wifi.sh menu` |
+| `gammastep` | night-light schedule in the display popup (gammastep itself must not run: only one program can own the screen colours) |
+| `docker` | Docker networks section of the network popup |
+| `qt5ct` | Qt half of `theme-toggle.sh` |
+
+To build `gammad`: `base-devel` and `wayland` (for `wayland-scanner`).
+
+### 2. Put the files in place
+
+The scripts and `config.toml` expect to live at `~/.config/swaybar`. Clone
+there, or symlink a clone:
+
+```sh
+git clone <this repo> ~/develop/swaybar
+ln -s ~/develop/swaybar ~/.config/swaybar
+```
+
+### 3. Build gammad
+
+```sh
+make -C ~/.config/swaybar/gammad
+```
+
+### 4. Sway config
+
+In `~/.config/sway/config`, point the bar at the config and restore display
+settings at login:
+
+```
+bar {
+    position top
+    font pango:DejaVu Sans Mono, Font Awesome 7 Free Solid, Font Awesome 7 Brands, 10
+    status_command i3status-rs ~/.config/swaybar/config.toml
+}
+
+# Restore picture settings from the display popup.
+exec [ -f ~/.config/swaybar/display-state ] && ~/.config/swaybar/gammad/gammad
+```
+
+`theme-toggle.sh` sets the colours of `bar-0`, the default name of the first bar.
+
+Then `swaymsg reload`.
+
+### 5. Permission rules (optional)
+
+Two popups read or write sysfs files that only root can use by default. The
+rules in `udev/` open them up:
+
+- `99-battery-charge-control.rules`: members of `wheel` can change the battery charge mode and charge limits.
+- `99-rapl-psys.rules`: everyone can read the RAPL energy counters, for the power block and power popup.
+
+```sh
+sudo cp ~/.config/swaybar/udev/*.rules /etc/udev/rules.d/
+sudo udevadm control --reload && sudo udevadm trigger
+```
+
+Without them the battery controls are read-only and power shows `?W`.
+
+### 6. Adjust for your machine
+
+Some values are specific to this laptop:
+
+- `config.toml`: the Bluetooth device MAC, and the `wlo1` WiFi interface in the AP block.
+- `clock-popup.py`: `HOME` (sunrise/sunset location) and the `WORLD` clocks.
+- `power.sh` and `udev/99-battery-charge-control.rules`: `AC` and `BAT0` power-supply names.
+
+## Developing
+
+- After editing popup code, run `~/.config/swaybar/popupctl.py quit`. The next click starts the daemon with the new code. Quitting closes open popups, including a running clock timer.
+- Run a popup in its own process for debugging: `./cpu-popup.py` (no argument). Errors go to the terminal.
+- The daemon logs to `$XDG_RUNTIME_DIR/swaybar-popupd.log`.
+- `pkill -x gammad` restores normal screen colours.

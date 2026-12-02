@@ -1,0 +1,3 @@
+# Let members of "wheel" change the battery charge mode and custom charge
+# limits (used by the swaybar battery popup).
+SUBSYSTEM=="power_supply", KERNEL=="BAT0", RUN+="/bin/sh -c 'cd /sys%p && chgrp wheel charge_types charge_control_start_threshold charge_control_end_threshold && chmod g+w charge_types charge_control_start_threshold charge_control_end_threshold'"
