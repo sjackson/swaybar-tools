@@ -83,7 +83,7 @@ window { background: transparent; }
 .card button.seg.last { border-radius: 0 8px 8px 0; }
 .card button.seg.primary { border-color: @accent; }
 .card scale trough { background: @hover; background-image: none; border: none; min-height: 4px; border-radius: 2px; }
-.card scale highlight { background: @accent; background-image: none; border: none; border-radius: 2px; }
+.card scale highlight { background: @fill; background-image: none; border: none; border-radius: 2px; }
 .card scale slider { background: @fg; background-image: none; border: none; box-shadow: none;
                      min-width: 14px; min-height: 14px; border-radius: 7px; margin: -6px; }
 .card scale value { color: @fg; font-size: 11px; }
@@ -93,10 +93,12 @@ window { background: transparent; }
 # raised surface so it stands out from the bar and dark windows.
 LIGHT = {"bg": "#e8e8e8", "fg": "#161616", "dim": "#424242", "border": "#a6a6a6",
          "warm": "#9a3412", "hot": "#b91c1c",
-         "hover": "#d6d6d6", "field": "#f7f7f7", "accent": "#1d4ed8"}
+         "hover": "#d6d6d6", "field": "#f7f7f7", "accent": "#1d4ed8",
+         "fill": "#1d4ed8"}  # slider fill
 DARK = {"bg": "#444444", "fg": "#ffffff", "dim": "#dadada", "border": "#767676",
         "warm": "#fde68a", "hot": "#fecaca",
-        "hover": "#525252", "field": "#363636", "accent": "#2563eb"}
+        "hover": "#525252", "field": "#363636", "accent": "#2563eb",
+        "fill": "#60a5fa"}  # slider fill: brighter than accent, which sits behind white text
 
 
 def read(path, default=None):
@@ -123,6 +125,15 @@ def interface_settings():
             return None
         _palette["settings"] = Gio.Settings.new(schema)
     return _palette["settings"]
+
+
+def graph_rgb(colour):
+    """A graph colour as RGB. Dark mode lifts it toward white: the saturated
+    mid-tones vanish against the grey card otherwise."""
+    rgb = hex_rgb(colour)
+    if _palette["dark"]:
+        rgb = tuple(c + (1 - c) * 0.4 for c in rgb)
+    return rgb
 
 
 def dark_mode():
@@ -194,7 +205,7 @@ class Sparkline(Gtk.DrawingArea):
 
     def __init__(self, colour, dark, lo=None, hi=None):
         super().__init__()
-        self.rgb = hex_rgb(colour)
+        self.colour = colour
         self.lo, self.hi = lo, hi
         self.values = deque(maxlen=HISTORY)
         self.set_size_request(-1, 26)
@@ -229,13 +240,14 @@ class Sparkline(Gtk.DrawingArea):
             cr.line_to(px, py)
         cr.line_to(pts[-1][0], h)
         cr.close_path()
-        cr.set_source_rgba(*self.rgb, 0.18)
+        rgb, dark = graph_rgb(self.colour), _palette["dark"]
+        cr.set_source_rgba(*rgb, 0.35 if dark else 0.18)
         cr.fill()
         cr.move_to(*pts[0])
         for px, py in pts[1:]:
             cr.line_to(px, py)
-        cr.set_source_rgba(*self.rgb, 1)
-        cr.set_line_width(1.5)
+        cr.set_source_rgba(*rgb, 1)
+        cr.set_line_width(2 if dark else 1.5)
         cr.stroke()
 
 
@@ -249,11 +261,10 @@ class Row:
         dot = Gtk.DrawingArea()
         dot.set_size_request(8, 8)
         dot.set_valign(Gtk.Align.CENTER)
-        rgb = hex_rgb(colour)
 
-        def draw_dot(_w, cr):
+        def draw_dot(_w, cr):  # same colour as the graph line
             cr.arc(4, 4, 4, 0, 6.283)
-            cr.set_source_rgb(*rgb)
+            cr.set_source_rgb(*graph_rgb(colour))
             cr.fill()
         dot.connect("draw", draw_dot)
 
