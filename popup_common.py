@@ -6,11 +6,19 @@ Python or GTK start-up. "<name>-popup.py toggle" asks the daemon to open or
 close it (see popupctl.py); running a popup script with no argument shows it
 in its own process, which is handy for debugging.
 
+Popups belong to the sway workspace they were opened on: they hide when it
+goes off screen and come back with it. The pin button in the header keeps a
+popup on every workspace instead.
+
 Popups are built on open and destroyed on close. Anything a popup starts must
 stop with it: use self.timeout_add() for timers, self.background() for
 threads, and self.on_close() for other cleanup (child processes, D-Bus).
 """
+import json
+import os
 import signal
+import socket
+import struct
 import sys
 import threading
 from collections import deque
@@ -88,6 +96,8 @@ window { background: transparent; }
                      min-width: 14px; min-height: 14px; border-radius: 7px; margin: -6px; }
 .card scale value { color: @fg; font-size: 11px; }
 .note { font-size: 10px; color: @dim; }
+.card button.pin:checked { background: @accent; color: #ffffff; }
+.card button.pin:checked:hover { background: shade(@accent, 1.1); }
 """
 # Light card matches the bar (theme-toggle.sh); the dark card is a lighter,
 # raised surface so it stands out from the bar and dark windows.
@@ -191,6 +201,130 @@ def add_css(css):
     Gtk.StyleContext.add_provider_for_screen(
         Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
     _extra_css.add(css)
+
+
+class Sway:
+    """Which workspaces sway shows, over its IPC socket.
+
+    Popups are layer-shell surfaces, which sit on an output above every
+    workspace; we hide and show them ourselves as workspaces come and go.
+    Without sway (no $SWAYSOCK, or it went away) every popup acts pinned.
+    """
+    MAGIC = b"i3-ipc"
+    GET_WORKSPACES, SUBSCRIBE = 1, 2
+    HEADER = struct.calcsize("=6sII")
+
+    def __init__(self):
+        self.query = self.events = None
+        self.buffer = b""
+        path = os.environ.get("SWAYSOCK")
+        if not path:
+            return
+        try:
+            self.query = self.connect(path)
+            self.events = self.connect(path)
+            self.send(self.events, self.SUBSCRIBE, json.dumps(["workspace"]))
+        except OSError as e:
+            print(f"popups: no sway IPC ({e}), popups show on every workspace", file=sys.stderr)
+            self.close()
+            return
+        GLib.io_add_watch(self.events.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                          self.on_event)
+
+    @staticmethod
+    def connect(path):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(1)
+        sock.connect(path)
+        return sock
+
+    def send(self, sock, kind, payload=""):
+        data = payload.encode()
+        sock.sendall(struct.pack("=6sII", self.MAGIC, len(data), kind) + data)
+
+    def close(self):
+        for sock in (self.query, self.events):
+            if sock is not None:
+                sock.close()
+        self.query = self.events = None
+
+    def workspaces(self):
+        """sway's GET_WORKSPACES reply, or None without sway."""
+        if self.query is None:
+            return None
+        try:
+            self.send(self.query, self.GET_WORKSPACES)
+            header = self.recv_exact(self.query, self.HEADER)
+            _magic, length, _kind = struct.unpack("=6sII", header)
+            return json.loads(self.recv_exact(self.query, length))
+        except (OSError, ValueError) as e:
+            print(f"popups: sway IPC failed ({e}), popups show on every workspace", file=sys.stderr)
+            self.close()
+            return None
+
+    @staticmethod
+    def recv_exact(sock, n):
+        data = b""
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise OSError("sway closed the IPC socket")
+            data += chunk
+        return data
+
+    def focused(self):
+        """Name of the focused workspace, or None without sway."""
+        for ws in self.workspaces() or []:
+            if ws.get("focused"):
+                return ws["name"]
+        return None
+
+    def on_event(self, _fd, condition):
+        try:
+            chunk = self.events.recv(65536) if condition & GLib.IOCondition.IN else b""
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self.close()
+            for popup in list(OPEN.values()):  # sway is gone: show them all
+                popup.follow_workspaces(None)
+            return False
+        self.buffer += chunk
+        changed = False
+        while len(self.buffer) >= self.HEADER:
+            _magic, length, kind = struct.unpack("=6sII", self.buffer[:self.HEADER])
+            if len(self.buffer) < self.HEADER + length:
+                break
+            body = self.buffer[self.HEADER:self.HEADER + length]
+            self.buffer = self.buffer[self.HEADER + length:]
+            if kind & 0x80000000:  # an event, not the reply to SUBSCRIBE
+                changed = True
+                try:
+                    event = json.loads(body)
+                except ValueError:
+                    continue
+                if event.get("change") == "rename":
+                    old, new = event.get("old", {}).get("name"), event.get("current", {}).get("name")
+                    for popup in OPEN.values():
+                        if popup.workspace == old:
+                            popup.workspace = new
+        if changed:
+            workspaces = self.workspaces()
+            visible = None if workspaces is None else {ws["name"] for ws in workspaces if ws.get("visible")}
+            for popup in list(OPEN.values()):
+                popup.follow_workspaces(visible)
+        return self.events is not None
+
+
+_sway = []
+
+
+def sway():
+    """The process-wide sway connection, made on first use."""
+    if not _sway:
+        _sway.append(Sway())
+    return _sway[0]
 
 
 def widget_timeout(widget, ms, fn):
@@ -327,6 +461,7 @@ class Popup(Gtk.Window):
         GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 6)
         GtkLayerShell.set_namespace(self, namespace)
         self.namespace = namespace
+        self.workspace = sway().focused()  # None: no sway, show everywhere
         self.right_margin = None
         self.width = 0
         self.reflow()
@@ -340,6 +475,12 @@ class Popup(Gtk.Window):
         label = Gtk.Label(label=eyebrow, xalign=0, hexpand=True)
         label.get_style_context().add_class("eyebrow")
         self.header.pack_start(label, True, True, 0)
+        self.pin = Gtk.ToggleButton(tooltip_text="Pin: show on every workspace")
+        self.pin.add(Gtk.Image.new_from_icon_name("view-pin-symbolic", Gtk.IconSize.BUTTON))
+        for cls in ("icon", "pin"):
+            self.pin.get_style_context().add_class(cls)
+        self.pin.connect("toggled", self.on_pin)
+        self.header.pack_start(self.pin, False, False, 0)
         self.card.pack_start(self.header, False, False, 0)
 
         total_box = Gtk.Box(spacing=4)
@@ -363,15 +504,48 @@ class Popup(Gtk.Window):
         events = Gtk.EventBox()
         events.add(self.card)
         if click_to_close:
-            events.connect("button-press-event", lambda *_: self.close_popup())
+            events.connect("button-press-event", self.on_card_click)
         self.add(events)
+
+    def on_card_click(self, *_):
+        # The pin button sits on the card: pressing it must not close us.
+        if not self.pin.get_state_flags() & Gtk.StateFlags.PRELIGHT:
+            self.close_popup()
+
+    # ----- workspaces and pinning ---------------------------------------------
+
+    def on_pin(self, button):
+        if not button.get_active():
+            # Unpinned: stay on the workspace we are looking at now.
+            self.workspace = sway().focused()
+
+    def follow_workspaces(self, visible):
+        """Hide while our workspace is off screen, unless pinned.
+        visible: names of the workspaces on screen, None = no sway."""
+        away = (visible is not None and not self.pin.get_active()
+                and self.workspace is not None and self.workspace not in visible)
+        if away == self.away:
+            return
+        self.away = away
+        if self.hidden:
+            return
+        if away:
+            self.hide()
+            self.release_slot()
+        else:
+            self.show()
+            if self.width:
+                self.claim_slot()
+
+    def on_screen(self):
+        return not self.hidden and not self.away
 
     # ----- side-by-side stacking ---------------------------------------------
 
     def on_size(self, _w, alloc):
         if alloc.width != self.width:
             self.width = alloc.width
-            if not self.hidden:
+            if self.on_screen():
                 self.claim_slot()
 
     def claim_slot(self):
@@ -398,6 +572,7 @@ class Popup(Gtk.Window):
     # Popups that must outlive their window (the clock's timer) hide instead
     # of closing: override close_popup() to call hide_popup().
     hidden = False
+    away = False  # on a workspace that is off screen (see follow_workspaces)
 
     def hide_popup(self):
         self.hidden = True
@@ -405,7 +580,11 @@ class Popup(Gtk.Window):
         self.release_slot()
 
     def show_popup(self):
+        """Show on the current workspace (the bar block, also for a popup
+        left behind on another workspace)."""
         self.hidden = False
+        self.away = False
+        self.workspace = sway().focused()
         self.show()
         if self.width:
             self.claim_slot()
