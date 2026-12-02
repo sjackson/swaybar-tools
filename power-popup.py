@@ -2,18 +2,22 @@
 """Power meters popup for the swaybar.
 
 Live power draw from every meter the laptop exposes, with a one-minute
-history graph per meter. Click the card to close; "toggle" opens/closes it.
+history graph per meter. The RAPL meters are root-only; the rapl-watts helper
+(rapl-watts/) publishes one-second averages of them in /run/rapl-watts/watts. Click the card to close; "toggle" opens/closes it.
 """
 if __name__ == "__main__":
     import popupctl
     popupctl.fast_path("power-popup")  # "toggle": hand the click to popupd before loading GTK
 
+import time
 from pathlib import Path
 
-from popup_common import GLib, Popup, read, run
+from popup_common import Popup, read, run
 
 POWERCAP = Path("/sys/class/powercap")
 PSU = Path("/sys/class/power_supply")
+RAPL_WATTS = Path("/run/rapl-watts/watts")
+STALE = 5  # seconds: the helper rewrites the file every second
 
 # (RAPL domain name, label, description, colour)
 RAPL_METERS = [
@@ -26,28 +30,22 @@ RAPL_METERS = [
 BATTERY_COLOUR = "#22c55e"
 
 
-class RaplMeter:
-    """Turns a cumulative RAPL energy counter into watts."""
-
-    def __init__(self, directory):
-        self.dir = directory
-        self.wrap = int(read(directory / "max_energy_range_uj", "0") or 0)
-        self.last = None
-
-    def sample(self):
-        """Watts since last call, or None if unreadable."""
-        raw = read(self.dir / "energy_uj")
-        if raw is None:
+def rapl_watts():
+    """{domain: watts} from the rapl-watts helper, or None if it is not running."""
+    try:
+        if time.time() - RAPL_WATTS.stat().st_mtime > STALE:
             return None
-        now = (int(raw), GLib.get_monotonic_time())
-        prev, self.last = self.last, now
-        if prev is None:
-            return 0.0
-        de = now[0] - prev[0]
-        if de < 0:
-            de += self.wrap
-        dt = (now[1] - prev[1]) / 1e6
-        return de / dt / 1e6 if dt > 0 else 0.0
+        text = RAPL_WATTS.read_text()
+    except OSError:
+        return None
+    watts = {}
+    for line in text.splitlines():
+        try:
+            name, value = line.split()
+            watts[name] = float(value)
+        except ValueError:
+            continue
+    return watts
 
 
 def find_rapl(name):
@@ -88,21 +86,19 @@ class PowerPopup(Popup):
         super().__init__("POWER DRAW", "W", "power-popup")
         self.rapl = []
         for name, label, desc, colour in RAPL_METERS:
-            d = find_rapl(name)
-            if d is not None:
-                meter = RaplMeter(d)
-                meter.sample()  # prime; first reading appears after one second
-                self.rapl.append((name, meter, self.row(label, desc, colour)))
+            if find_rapl(name) is not None:
+                self.rapl.append((name, self.row(label, desc, colour)))
         self.battery = self.row("Battery", "Charge / discharge rate", BATTERY_COLOUR)
         self.finish()
 
     def update(self):
         on_ac = read(PSU / "AC" / "online") == "1"
-        readings = {}
-        for name, meter, row in self.rapl:
-            w = meter.sample()
-            readings[name] = w
-            row.set(w, "no access" if w is None else f"{w:5.1f} W")
+        readings = rapl_watts()
+        for name, row in self.rapl:
+            w = None if readings is None else readings.get(name)
+            row.set(w, "rapl-watts not running" if readings is None
+                    else "n/a" if w is None else f"{w:5.1f} W")
+        readings = readings or {}
 
         bw = battery_watts()
         cap = read(PSU / "BAT0" / "capacity", "?")

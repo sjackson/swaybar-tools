@@ -23,7 +23,7 @@ small GTK3 layer-shell windows written in Python.
 
 Other scripts the bar uses:
 
-- `power.sh`: the power-draw block (RAPL on AC, battery current × voltage unplugged).
+- `power.sh`: the power-draw block (RAPL platform power on AC, battery current × voltage unplugged).
 - `wifi.sh`: `toggle` turns the WiFi radio on or off (right-click on net/AP); `menu` picks an access point from a wofi list.
 - `theme-toggle.sh`: the light/dark block. Flips GTK, Qt (qt5ct) and the bar colours; open popups follow live.
 
@@ -50,6 +50,12 @@ tracking over sway IPC) is in `popup_common.py`.
 `gammad/` is a small C daemon that holds a gamma ramp on every output through
 `wlr-gamma-control`, for the display popup's picture settings. It keeps
 running after the popup closes. Settings are saved in `display-state`.
+
+`rapl-watts/` is a small root service for the power block and power popup.
+The RAPL energy counters are root-only, because read at full speed they leak
+secrets from other programs and the kernel through power use (PLATYPUS,
+CVE-2020-8694). The service reads them once a second and publishes the
+averages, which are useless to that attack, in `/run/rapl-watts/watts`.
 
 ## Install
 
@@ -113,20 +119,33 @@ exec [ -f ~/.config/swaybar/display-state ] && ~/.config/swaybar/gammad/gammad
 
 Then `swaymsg reload`.
 
-### 5. Permission rules (optional)
+### 5. Power meters and battery controls (optional)
 
-Two popups read or write sysfs files that only root can use by default. The
-rules in `udev/` open them up:
-
-- `99-battery-charge-control.rules`: members of `wheel` can change the battery charge mode and charge limits.
-- `99-rapl-psys.rules`: everyone can read the RAPL energy counters, for the power block and power popup.
+The power block and power popup need the `rapl-watts` service. It is copied to
+`/usr/local/libexec` and `/etc/systemd/system`, not run from your home folder:
+a root service must not run a file your user can edit.
 
 ```sh
-sudo cp ~/.config/swaybar/udev/*.rules /etc/udev/rules.d/
+sudo make -C ~/.config/swaybar/rapl-watts install
+```
+
+After editing `rapl-watts.py`, run the same command again. `uninstall` removes it.
+Without the service, power on AC shows `?W` and the RAPL meters in the popup
+say `rapl-watts not running`.
+
+The battery charge mode and charge limits are root-only too.
+`udev/99-battery-charge-control.rules` lets members of `wheel` change them:
+
+```sh
+sudo cp ~/.config/swaybar/udev/99-battery-charge-control.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
-Without them the battery controls are read-only and power shows `?W`.
+Without it the battery controls are read-only.
+
+Do not make the RAPL counters world-readable with a udev rule or `chmod`: that
+re-opens the PLATYPUS side channel. If you did so before, delete the rule and
+reboot to restore the kernel's root-only default.
 
 ### 6. Adjust for your machine
 

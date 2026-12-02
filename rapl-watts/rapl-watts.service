@@ -1,0 +1,36 @@
+[Unit]
+Description=Publish one-second RAPL power averages for the swaybar
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/rapl-watts
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=rapl-watts
+RuntimeDirectoryMode=0755
+UMask=0022
+
+# Reads sysfs and writes one file in /run; needs nothing else.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
