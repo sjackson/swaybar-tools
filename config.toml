@@ -24,7 +24,7 @@ cmd = "~/.config/swaybar/wifi.sh toggle"
 # Connected AP BSSID
 [[block]]
 block = "custom"
-command = "[ \"$(nmcli radio wifi)\" = enabled ] && iw dev wlo1 link | awk '/Connected to/{print \"AP \" $3}' || echo 'AP off'"
+command = "[ \"$(nmcli radio wifi)\" = enabled ] && iw dev wlo1 link | awk '/Connected to/{print \"AP \" $3; f=1} END{if(!f) print \"AP none\"}' || echo 'AP off'"
 interval = 5
 hide_when_empty = true
 [[block.click]]
