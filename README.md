@@ -70,8 +70,8 @@ Clone the repo anywhere and run the installer as yourself (it uses `sudo`
 where it needs root):
 
 ```sh
-git clone <this repo> ~/develop/swaybar
-~/develop/swaybar/install.sh
+git clone <this repo> ~/develop/swaybar-tools
+~/develop/swaybar-tools/install.sh
 ```
 
 It does steps 1, 2, 3 and 5 below:
@@ -117,8 +117,8 @@ The scripts and `config.toml` expect to live at `~/.config/swaybar`. Clone
 there, or symlink a clone:
 
 ```sh
-git clone <this repo> ~/develop/swaybar
-ln -s ~/develop/swaybar ~/.config/swaybar
+git clone <this repo> ~/develop/swaybar-tools
+ln -s ~/develop/swaybar-tools ~/.config/swaybar
 ```
 
 ### 3. Build gammad
