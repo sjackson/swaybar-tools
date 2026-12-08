@@ -41,7 +41,6 @@ Other scripts the bar uses:
   - Each app's TCP traffic, read with `ss`. Connections over loopback (localhost) are left out, since they never reach the network.
   - **System / other users:** connections of root and other users, such as snapd downloading snap updates. Without root, `ss` shows their traffic but not which program owns them.
   - **Other traffic:** what the card moved beyond the listed apps: UDP (including QUIC, which browsers use a lot), connections that open and close between samples, and packet headers. Hidden below 1 KB/s.
-
 - **USB:** one entry per physical socket. Linux sees each USB-A 3 socket as two ports (a USB 2 and a USB 3 half), and a USB-C socket on two buses; the popup merges them. Built-in devices sit on hard-wired ports and are listed apart; the bar block and the headline count only what is plugged into a socket. A USB 3 device that came up at USB 2 speed gets a warning: usually a USB 2 cable. Everything comes from sysfs, so opening the popup does not wake sleeping devices.
 
 ### How it works
@@ -67,7 +66,28 @@ averages, which are useless to that attack, in `/run/rapl-watts/watts`.
 
 ## Install
 
-Arch Linux package names; other distros have the same tools under similar names.
+Clone the repo anywhere and run the installer as yourself (it uses `sudo`
+where it needs root):
+
+```sh
+git clone <this repo> ~/develop/swaybar
+~/develop/swaybar/install.sh
+```
+
+It does steps 1, 2, 3 and 5 below:
+
+- Installs the packages with pacman (Arch and derivatives), apt (Debian, Ubuntu), dnf (Fedora) or zypper (openSUSE). It checks each name first and lists any the repositories lack, rather than failing. On other distros it lists what to install.
+- Links `~/.config/swaybar` to the clone and builds `gammad`.
+- Offers the `rapl-watts` service and a battery udev rule, for your battery and your admin group (`wheel` or `sudo`).
+- Prints the sway config to add (step 4) and the values to adjust (step 6).
+
+Run it again at any time. Options: `--no-packages`, `--yes` (accept the optional
+root steps), `--dry-run` (print commands only). Only the Arch path has been run
+for real. Debian and Ubuntu ship Font Awesome 4 and may lack i3status-rust: the
+installer says so and where to get them.
+
+The steps below are what it does, for doing it by hand. They use Arch package
+names.
 
 ### 1. Dependencies
 
@@ -75,8 +95,8 @@ Required:
 
 ```sh
 sudo pacman -S sway i3status-rust python-gobject gtk3 gtk-layer-shell \
-    ttf-font-awesome networkmanager iw bluez libpulse playerctl \
-    brightnessctl libnotify iproute2 iputils
+    otf-font-awesome networkmanager iw bluez libpulse playerctl \
+    brightnessctl libnotify iproute2 iputils xdg-utils
 ```
 
 Optional:
