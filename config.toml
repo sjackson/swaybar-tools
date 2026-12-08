@@ -46,6 +46,14 @@ cmd = "~/.config/swaybar/bluetooth-popup.py toggle"
 button = "right"
 action = "toggle"
 
+# Devices plugged into the USB sockets (built-in camera, Bluetooth not counted).
+[[block]]
+block = "custom"
+command = "~/.config/swaybar/usb.sh"
+interval = 3
+[[block.click]]
+button = "left"
+cmd = "~/.config/swaybar/usb-popup.py toggle"
 
 [[block]]
 block = "battery"

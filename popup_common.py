@@ -36,7 +36,7 @@ HISTORY = 60  # samples (one per second)
 # Open popups sit side by side under the bar instead of overlapping.
 # Order is right to left, matching where their blocks sit on the bar.
 STACK_ORDER = ["display-popup", "clock-popup", "cpu-popup", "temps-popup", "memory-popup", "sound-popup", "power-popup",
-               "battery-popup", "bluetooth-popup", "wifi-popup",
+               "battery-popup", "usb-popup", "bluetooth-popup", "wifi-popup",
                "network-popup"]
 STACK_GAP = 8  # px between popups and from the screen edge
 

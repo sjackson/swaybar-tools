@@ -12,6 +12,7 @@ small GTK3 layer-shell windows written in Python.
 | net | `network-popup.py` | Live traffic graphs and totals, busiest apps, connection details, public IP on demand, health checks (gateway and internet ping, DNS, NetworkManager connectivity), VPNs, saved WiFi networks, Docker networks |
 | AP | `wifi-popup.py` | Every access point by BSSID, sorted by signal. Click one to connect; a password field appears if needed |
 | bluetooth | `bluetooth-popup.py` | Radio switch, paired devices (connect, battery, trust, forget), scan and pair with PIN/passkey prompts. Talks to BlueZ over D-Bus |
+| USB | `usb-popup.py` | Each USB socket and what is plugged into it (kind, maker, link speed, driver, power draw, sleeping or awake, mounted drives), the charger on the USB-C port and how much power it offers, and the built-in USB devices (camera, Bluetooth) |
 | battery | `battery-popup.py` | Charge, time left, health against design capacity, rate/charge/voltage graphs, charge mode and charge limits |
 | power | `power-popup.py` | Power draw from every meter the laptop exposes (RAPL platform, package, cores, graphics, memory, battery), with history graphs |
 | sound | `sound-popup.py` | Volume with a live level meter, output device and port, balance, per-app volume, now-playing controls, microphone |
@@ -23,13 +24,14 @@ small GTK3 layer-shell windows written in Python.
 
 Other scripts the bar uses:
 
+- `usb.sh`: the USB block, the number of devices plugged into the USB sockets.
 - `power.sh`: the power-draw block (RAPL platform power on AC, battery current × voltage unplugged).
 - `wifi.sh`: `toggle` turns the WiFi radio on or off (right-click on net/AP); `menu` picks an access point from a wofi list.
 - `theme-toggle.sh`: the light/dark block. Flips GTK, Qt (qt5ct) and the bar colours; open popups follow live.
 
 ### Using them
 
-- **Open / close:** click the bar block. Esc or ✕ also closes. The CPU, memory, temps and power cards close when you click anywhere on them.
+- **Open / close:** click the bar block. Esc or ✕ also closes. The CPU, memory, temps, power and USB cards close when you click anywhere on them.
 - **Several at once:** open popups sit side by side under the bar in the same order as their blocks.
 - **Workspaces:** a popup belongs to the workspace you opened it on. It hides when you switch away and comes back when you return. Click its bar block on another workspace to bring it there.
 - **Pin:** the pin button in each popup's header keeps it on every workspace. The icon stands upright when pinned, tilted when not.
@@ -39,6 +41,8 @@ Other scripts the bar uses:
   - Each app's TCP traffic, read with `ss`. Connections over loopback (localhost) are left out, since they never reach the network.
   - **System / other users:** connections of root and other users, such as snapd downloading snap updates. Without root, `ss` shows their traffic but not which program owns them.
   - **Other traffic:** what the card moved beyond the listed apps: UDP (including QUIC, which browsers use a lot), connections that open and close between samples, and packet headers. Hidden below 1 KB/s.
+
+- **USB:** one entry per physical socket. Linux sees each USB-A 3 socket as two ports (a USB 2 and a USB 3 half), and a USB-C socket on two buses; the popup merges them. Built-in devices sit on hard-wired ports and are listed apart; the bar block and the headline count only what is plugged into a socket. A USB 3 device that came up at USB 2 speed gets a warning: usually a USB 2 cable. Everything comes from sysfs, so opening the popup does not wake sleeping devices.
 
 ### How it works
 
