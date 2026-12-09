@@ -2,16 +2,16 @@
 """Popup daemon: one resident GTK process that hosts every swaybar popup.
 
 Started on demand by popupctl.py (no sway config needed). Listens on an
-abstract unix socket for "toggle <name>" and "quit". Popups are built when
+private Unix socket for "toggle <name>" and "quit". Popups are built when
 opened and destroyed when closed; the modules stay loaded, so opening one
 skips the ~200 ms Python + GTK start-up.
 
 After editing popup code run "popupctl.py quit"; the next click restarts it.
 Log: $XDG_RUNTIME_DIR/swaybar-popupd.log
 """
+import fcntl
 import os
 import socket
-import struct
 import sys
 from pathlib import Path
 
@@ -19,23 +19,24 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import popupctl  # noqa: E402
 
-# Bind before loading GTK: clients that connect meanwhile wait in the backlog.
-listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
-    listener.bind(popupctl.ADDRESS)
-except OSError:
+    directory = popupctl.runtime_dir()
+    address = directory / "swaybar-popupd.sock"
+    # Hold the lock until exit, so only one process can remove a stale socket.
+    lock_fd = os.open(directory / "swaybar-popupd.lock",
+                      os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-            probe.connect(popupctl.ADDRESS)
-            owner = popupctl.peer_uid(probe)
-    except OSError:
-        owner = None
-    if owner == os.getuid():
-        print("popupd already running", file=sys.stderr)
-    else:
-        print(f"popupd: socket name taken by uid {owner}, not starting", file=sys.stderr)
-    sys.exit(0 if owner == os.getuid() else 1)
-listener.listen(16)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    address.unlink(missing_ok=True)
+    # Bind before loading GTK: clients that connect meanwhile wait in the backlog.
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(os.fspath(address))
+    listener.listen(16)
+except OSError as e:
+    print(f"popupd: {e}", file=sys.stderr)
+    sys.exit(1)
 
 import importlib.util  # noqa: E402
 import signal  # noqa: E402
@@ -89,9 +90,7 @@ def on_connect(_fd, _condition):
     with conn:
         conn.settimeout(1)
         try:
-            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-            _pid, uid, _gid = struct.unpack("3i", creds)
-            if uid != os.getuid():  # abstract sockets have no file permissions
+            if popupctl.peer_uid(conn) != os.getuid():
                 return True
             words = conn.recv(256).decode(errors="replace").split()
         except OSError:
@@ -100,7 +99,7 @@ def on_connect(_fd, _condition):
         toggle(words[1])
     elif words == ["quit"]:
         quit_daemon()
-    elif words:  # empty: a client or second daemon only checking who we are
+    elif words:
         print(f"popupd: ignoring {words!r}", file=sys.stderr)
     return True
 
@@ -119,4 +118,8 @@ GLib.io_add_watch(listener.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN,
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     unix_signal_add(sig, quit_daemon)
 GLib.idle_add(preload, list(STACK_ORDER))
-Gtk.main()
+try:
+    Gtk.main()
+finally:
+    listener.close()
+    address.unlink(missing_ok=True)

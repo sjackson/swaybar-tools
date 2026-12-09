@@ -24,11 +24,11 @@ import subprocess
 from pathlib import Path
 
 from popup_common import GLib, Gtk, GtkLayerShell, Popup, add_css, read, run
+from popupctl import runtime_dir
 
 HERE = Path(__file__).resolve().parent
 GAMMAD = HERE / "gammad" / "gammad"
 STATE = HERE / "display-state"
-STATUS = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "swaybar-gammad.status"
 GAMMASTEP_INI = Path.home() / ".config" / "gammastep" / "config.ini"
 
 # key: (label, description, min, max, step, default, mark, format)
@@ -342,7 +342,13 @@ class DisplayPopup(Popup):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def show_status(self):
-        status = dict(line.split("=", 1) for line in (read(STATUS) or "").splitlines()
+        try:
+            text = read(runtime_dir() / "swaybar-gammad.status", "")
+        except OSError as e:
+            self.error.set_text(str(e))
+            self.error.show()
+            return
+        status = dict(line.split("=", 1) for line in text.splitlines()
                       if "=" in line)
         self.show_night_status(status)
         if not GAMMAD.exists():

@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <wayland-client.h>
 
 #include "wlr-gamma-control-unstable-v1-client-protocol.h"
@@ -48,7 +49,7 @@ struct output {
 static struct zwlr_gamma_control_manager_v1 *manager;
 static struct output *outputs;
 static struct settings cur = {1, 1, 6500, 1, 0, 0};
-static char state_path[512], status_path[512], gammastep_cmd[1024];
+static char state_path[512], status_path[512], gammastep_config[512];
 
 static double clamp(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -91,7 +92,7 @@ static void read_schedule(void) {
         sigprocmask(SIG_SETMASK, &none, NULL);
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
-        execl("/bin/sh", "sh", "-c", gammastep_cmd, (char *)NULL);
+        execlp("timeout", "timeout", "5", "gammastep", "-p", "-c", gammastep_config, (char *)NULL);
         _exit(127);
     }
     close(pipefd[1]);
@@ -138,8 +139,10 @@ static void write_status(void) {
         if (o->failed) failed++;
         else if (o->size) held++;
     }
-    FILE *f = fopen(status_path, "w");
-    if (!f) return;
+    int fd = open(status_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return; }
     fprintf(f, "held=%d\nfailed=%d\n", held, failed);
     if (cur.autotemp)
         fprintf(f, "schedule=%s\nperiod=%s\ntemp=%.0f\nbrightness=%.2f\n",
@@ -235,10 +238,19 @@ int main(void) {
     sigaddset(&mask, SIGINT);
     sigprocmask(SIG_BLOCK, &mask, NULL);
     const char *home = getenv("HOME"), *run = getenv("XDG_RUNTIME_DIR");
-    snprintf(state_path, sizeof state_path, "%s/.config/swaybar/display-state", home ? home : "");
-    snprintf(status_path, sizeof status_path, "%s/swaybar-gammad.status", run ? run : "/tmp");
-    snprintf(gammastep_cmd, sizeof gammastep_cmd,
-             "timeout 5 gammastep -p -c '%s/.config/gammastep/config.ini'", home ? home : "");
+    struct stat info;
+    if (!run || *run != '/' || lstat(run, &info) < 0 || !S_ISDIR(info.st_mode) ||
+        (info.st_mode & 07777) != 0700 || info.st_uid != getuid()) {
+        fprintf(stderr, "gammad: XDG_RUNTIME_DIR must be an absolute path to a user-owned directory with mode 0700\n");
+        return 1;
+    }
+    if (!home || *home != '/' ||
+        snprintf(state_path, sizeof state_path, "%s/.config/swaybar/display-state", home) >= (int)sizeof state_path ||
+        snprintf(status_path, sizeof status_path, "%s/swaybar-gammad.status", run) >= (int)sizeof status_path ||
+        snprintf(gammastep_config, sizeof gammastep_config, "%s/.config/gammastep/config.ini", home) >= (int)sizeof gammastep_config) {
+        fprintf(stderr, "gammad: missing or invalid configuration or runtime path\n");
+        return 1;
+    }
     load_settings();
     if (cur.autotemp) read_schedule();
 

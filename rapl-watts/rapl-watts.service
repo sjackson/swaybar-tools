@@ -1,5 +1,5 @@
 [Unit]
-Description=Publish one-second RAPL power averages for the swaybar
+Description=Publish RAPL power averages over at least one second for the swaybar
 
 [Service]
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/rapl-watts

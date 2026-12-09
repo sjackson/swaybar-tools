@@ -32,6 +32,7 @@ Other scripts the bar uses:
 ### Using them
 
 - **Open / close:** click the bar block. Esc or ✕ also closes. The CPU, memory, temps, power and USB cards close when you click anywhere on them.
+- **Sound:** right-click the sound block to mute or unmute audio output.
 - **Several at once:** open popups sit side by side under the bar in the same order as their blocks.
 - **Workspaces:** a popup belongs to the workspace you opened it on. It hides when you switch away and comes back when you return. Click its bar block on another workspace to bring it there.
 - **Pin:** the pin button in each popup's header keeps it on every workspace. The icon stands upright when pinned, tilted when not.
@@ -47,12 +48,16 @@ Other scripts the bar uses:
 
 All popups run in one resident process, `popupd.py`, so a click opens a popup
 in milliseconds instead of waiting for Python and GTK to start. The bar runs
-`<name>-popup.py toggle`, which hands the click to the daemon over a unix
-socket (`popupctl.py`) without loading GTK, and starts the daemon if it is not
-running. No sway config is needed for the daemon.
+`<name>-popup.py toggle`, which hands the click to the daemon over a Unix socket
+(`popupctl.py`) without loading GTK and starts the daemon on demand. The daemon
+and `gammad` require a user-owned `XDG_RUNTIME_DIR` with mode `0700`, as normally
+provided by the login session.
 
 Shared look and plumbing (cards, graphs, stacking, theming, workspace
 tracking over sway IPC) is in `popup_common.py`.
+
+The sound popup downloads remote artwork directly from public addresses on
+standard HTTP or HTTPS ports. Local artwork from media players is also supported.
 
 `gammad/` is a small C daemon that holds a gamma ramp on every output through
 `wlr-gamma-control`, for the display popup's picture settings. It keeps
@@ -61,8 +66,8 @@ running after the popup closes. Settings are saved in `display-state`.
 `rapl-watts/` is a small root service for the power block and power popup.
 The RAPL energy counters are root-only, because read at full speed they leak
 secrets from other programs and the kernel through power use (PLATYPUS,
-CVE-2020-8694). The service reads them once a second and publishes the
-averages, which are useless to that attack, in `/run/rapl-watts/watts`.
+CVE-2020-8694). The service waits at least one second between readings and
+publishes coarse averages in `/run/rapl-watts/watts`.
 
 ## Install
 
@@ -85,6 +90,10 @@ Run it again at any time. Options: `--no-packages`, `--yes` (accept the optional
 root steps), `--dry-run` (print commands only). Only the Arch path has been run
 for real. Debian and Ubuntu ship Font Awesome 4 and may lack i3status-rust: the
 installer says so and where to get them.
+
+For an existing installation, rerun `~/.config/swaybar/install.sh --no-packages`
+after updating the checkout. Accept the `rapl-watts` prompt if you use the
+service, then start a new Sway session to load the updated desktop daemons.
 
 The steps below are what it does, for doing it by hand. They use Arch package
 names.
@@ -149,15 +158,26 @@ Then `swaymsg reload`.
 
 ### 5. Power meters and battery controls (optional)
 
-The power block and power popup need the `rapl-watts` service. It is copied to
-`/usr/local/libexec` and `/etc/systemd/system`, not run from your home folder:
-a root service must not run a file your user can edit.
+The power block and power popup need the `rapl-watts` service. Install the
+reviewed script and service unit into root-owned directories.
 
 ```sh
-sudo make -C ~/.config/swaybar/rapl-watts install
+sudo install -D -T -m 0755 -- ~/.config/swaybar/rapl-watts/rapl-watts.py /usr/local/libexec/rapl-watts &&
+sudo install -D -T -m 0644 -- ~/.config/swaybar/rapl-watts/rapl-watts.service /etc/systemd/system/rapl-watts.service &&
+sudo systemctl daemon-reload &&
+sudo systemctl enable rapl-watts.service &&
+sudo systemctl restart rapl-watts.service
 ```
 
-After editing `rapl-watts.py`, run the same command again. `uninstall` removes it.
+To update the service, repeat the installation commands. To remove it, run the
+following commands.
+
+```sh
+sudo systemctl disable --now rapl-watts.service &&
+sudo rm -f -- /usr/local/libexec/rapl-watts /etc/systemd/system/rapl-watts.service &&
+sudo systemctl daemon-reload
+```
+
 Without the service, power on AC shows `?W` and the RAPL meters in the popup
 say `rapl-watts not running`.
 

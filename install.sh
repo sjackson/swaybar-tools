@@ -207,7 +207,11 @@ elif [[ ! -d /run/systemd/system ]]; then
     warn "rapl-watts needs systemd: skipping it (power on AC will show ?W)"
 elif ask "Install the rapl-watts root service for the power block and popup?"; then
     say "Installing rapl-watts"
-    run sudo make -C "$REPO/rapl-watts" install
+    run sudo install -D -T -m 0755 -- "$REPO/rapl-watts/rapl-watts.py" /usr/local/libexec/rapl-watts
+    run sudo install -D -T -m 0644 -- "$REPO/rapl-watts/rapl-watts.service" /etc/systemd/system/rapl-watts.service
+    run sudo systemctl daemon-reload
+    run sudo systemctl enable rapl-watts.service
+    run sudo systemctl restart rapl-watts.service
 fi
 
 # ---------------------------------------------------- battery charge rule
@@ -271,6 +275,8 @@ $(say "Done. Still to do by hand:")
    - config.toml: the Bluetooth device MAC, and the WiFi interface "wlo1"${wifi:+ (yours is $wifi)}
    - clock-popup.py: HOME (sunrise/sunset location) and the WORLD clocks
    - power.sh: the AC and BAT0 power-supply names${battery:+ (your battery is $battery)}
+
+If you upgraded an existing installation, start a new Sway session to load the updated daemons.
 
 Optional packages: $OPTIONAL
 EOF

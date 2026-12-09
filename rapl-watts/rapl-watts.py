@@ -1,15 +1,13 @@
 #!/usr/bin/python3 -I
-"""rapl-watts: publish RAPL power draw, averaged over one second, for the bar.
+"""rapl-watts: publish RAPL power draw averaged over at least one second.
 
 The kernel keeps the RAPL energy counters (/sys/class/powercap/intel-rapl:*)
 readable by root only: at full resolution they are a power side channel that
 leaks secrets from other processes and the kernel (PLATYPUS, CVE-2020-8694).
-This daemon runs as root, reads them once a second and writes one line per
-domain, "<name> <watts>" with 0.1 W resolution, to /run/rapl-watts/watts.
-Coarse averages like these are no use to the attack.
+This daemon runs as root, reads them at least one second apart and writes one
+line per domain, "<name> <watts>" with 0.1 W resolution, to /run/rapl-watts/watts.
 
-Installed outside the user's home (see Makefile): a root service must not run
-a file its user can edit.
+The installer copies the service to root-owned system paths.
 """
 import os
 import sys
@@ -43,6 +41,11 @@ def energy(path):
         return None
 
 
+def sample(path):
+    value = energy(path)
+    return value, time.monotonic()
+
+
 def publish(text):
     tmp = OUT.with_name(OUT.name + ".tmp")
     tmp.write_text(text)
@@ -56,20 +59,16 @@ def main():
         while not meters:
             time.sleep(5)
             meters = domains()
-    last = {name: energy(path) for name, (path, _) in meters.items()}
-    then = deadline = time.monotonic()
+    last = {name: sample(path) for name, (path, _) in meters.items()}
     while True:
-        deadline += INTERVAL
-        time.sleep(max(0.0, deadline - time.monotonic()))
-        now = time.monotonic()
-        if now - deadline > INTERVAL:  # woke from suspend: don't race to catch up
-            deadline = now
-        elapsed, then = now - then, now
+        # Wait after finishing the previous sweep, even after a delayed read.
+        time.sleep(INTERVAL)
         lines = []
         for name, (path, wrap) in meters.items():
-            value = energy(path)
-            prev, last[name] = last[name], value
-            if value is None or prev is None or elapsed <= 0:
+            prev, then = last[name]
+            value, now = last[name] = sample(path)
+            elapsed = now - then
+            if value is None or prev is None or elapsed < INTERVAL:
                 continue
             delta = value - prev
             if delta < 0:

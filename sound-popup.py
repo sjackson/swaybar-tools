@@ -10,20 +10,23 @@ if __name__ == "__main__":
     popupctl.fast_path("sound-popup")  # "toggle": hand the click to popupd before loading GTK
 
 import hashlib
+import http.client
 import json
 import os
 import struct
 import subprocess
 import tempfile
 import threading
-import urllib.request
+import time
 from pathlib import Path
 
+from artwork_http import open_artwork
 from popup_common import GLib, Gtk, GtkLayerShell, Popup, add_css, hex_rgb, run, widget_timeout
 
 ART_CACHE = Path.home() / ".cache" / "swaybar-art"
 MAX_ART_BYTES = 5 * 1024 * 1024
 MAX_ART_CACHE_BYTES = 50 * 1024 * 1024
+ART_DOWNLOADS = threading.BoundedSemaphore(2)
 METER_GREEN, METER_AMBER, METER_RED = "#22c55e", "#f59e0b", "#ef4444"
 MAX_VOLUME = 150  # %, same ceiling as pavucontrol's "amplified" range
 
@@ -62,6 +65,7 @@ def prepare_art_cache():
         return False
     entries = []
     total = 0
+    stale = time.time() - 60
     for child in ART_CACHE.iterdir():
         try:
             if not child.is_file():
@@ -69,6 +73,8 @@ def prepare_art_cache():
             stat = child.stat()
         except OSError:
             continue
+        if child.name.startswith("tmp") and stat.st_mtime >= stale:
+            continue  # a download may still be writing this file
         entries.append((stat.st_mtime, stat.st_size, child))
         total += stat.st_size
     for _mtime, size, child in sorted(entries):
@@ -86,12 +92,13 @@ def download_art(url, path):
     """Download a small image atomically; player metadata is untrusted."""
     temp_name = None
     try:
-        with urllib.request.urlopen(url, timeout=5) as response:
+        with open_artwork(url) as response:
             content_type = response.headers.get_content_type()
             content_length = response.headers.get("Content-Length")
             if not content_type.startswith("image/"):
                 return None
-            if content_length and int(content_length) > MAX_ART_BYTES:
+            size = int(content_length) if content_length is not None else None
+            if size is not None and not 0 < size <= MAX_ART_BYTES:
                 return None
             with tempfile.NamedTemporaryFile(dir=ART_CACHE, delete=False) as tmp:
                 temp_name = tmp.name
@@ -101,10 +108,12 @@ def download_art(url, path):
                         return None
                     tmp.write(chunk)
                     remaining -= len(chunk)
+                if size is not None and size != MAX_ART_BYTES - remaining:
+                    return None
         Path(temp_name).replace(path)
         prepare_art_cache()
         return str(path)
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
     finally:
         if temp_name:
@@ -577,27 +586,39 @@ class SoundPopup(Popup):
         if url == self.art_url:
             return
         self.art_url = url
+        self.art.clear()
         if not url:
-            self.art.clear()
             return
         if url.startswith("file://"):
-            self.show_art_file(url[7:])
+            path = Path(url[7:])
+            if path.is_absolute() and path.is_file():
+                self.show_art_file(str(path))
             return
         if url.startswith(("http://", "https://")):
             if not prepare_art_cache():
-                self.art.clear()
                 return
             path = ART_CACHE / hashlib.sha1(url.encode()).hexdigest()
             if path.exists():
                 self.show_art_file(str(path))
                 return
 
+            if not ART_DOWNLOADS.acquire(blocking=False):
+                self.art_url = None  # retry on the next metadata refresh
+                return
+
             def fetch():
-                return download_art(url, path)
-            threading.Thread(target=lambda: GLib.idle_add(
-                lambda p=fetch(): p and not self.closed and url == self.art_url
-                and self.show_art_file(p)),
-                daemon=True).start()
+                try:
+                    result = download_art(url, path)
+                    if result:
+                        GLib.idle_add(lambda: not self.closed and url == self.art_url
+                                      and self.show_art_file(result))
+                finally:
+                    ART_DOWNLOADS.release()
+
+            try:
+                threading.Thread(target=fetch, daemon=True).start()
+            except RuntimeError:
+                ART_DOWNLOADS.release()
 
     def show_art_file(self, path):
         from gi.repository import GdkPixbuf
