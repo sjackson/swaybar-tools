@@ -17,13 +17,11 @@ if __name__ == "__main__":
     popupctl.fast_path("display-popup")  # "toggle": hand the click to popupd before loading GTK
 
 import configparser
-import os
-import signal
 import subprocess
 from pathlib import Path
 
 import brightness
-from brightness import GAMMAD, gammad_pid
+from brightness import GAMMAD
 from popup_common import Gdk, GLib, Gtk, GtkLayerShell, Popup, add_css, read, run
 from popupctl import runtime_dir
 
@@ -66,8 +64,8 @@ def defaults():
 
 
 def picture_only(state):
-    """State without the night-light switch, which presets leave alone."""
-    return {k: v for k, v in state.items() if k != "auto"}
+    """Presets change only the picture controls."""
+    return {k: state[k] for k in (*PICTURE, "invert")}
 
 
 def read_gammastep():
@@ -81,14 +79,18 @@ def write_gammastep(key, value):
     if not ini.has_section("general"):
         ini.add_section("general")
     ini.set("general", key, str(int(value)))
+    GAMMASTEP_INI.parent.mkdir(parents=True, exist_ok=True)
     with open(GAMMASTEP_INI, "w") as f:
         ini.write(f, space_around_delimiters=False)  # gammastep's own format
 
 
-def load_state():
-    state = defaults()
-    saved = brightness.state_values()
-    return {k: saved.get(k, v) for k, v in state.items()}
+def load_state(name, saved):
+    ini = read_gammastep()
+    base = defaults() | {
+        "temp-day": ini.getfloat("general", "temp-day", fallback=6500),
+        "temp-night": ini.getfloat("general", "temp-night", fallback=4500),
+    }
+    return brightness.settings(saved, name, base)
 
 
 def monitor_for(display, rect):
@@ -106,7 +108,7 @@ class SliderRow:
     def __init__(self, box, name, desc, lo, hi, step, fmt, on_change, mark=None):
         self.fmt, self.on_change = fmt, on_change
         self.pending = None
-        grid = Gtk.Grid(column_spacing=8, row_spacing=1)
+        self.grid = grid = Gtk.Grid(column_spacing=8, row_spacing=1)
         grid.set_margin_top(8)
         name_l = css_classes(Gtk.Label(label=name, xalign=0, hexpand=True), "row-name")
         self.desc = css_classes(Gtk.Label(label=desc, xalign=0, ellipsize=3), "row-desc")
@@ -133,8 +135,8 @@ class SliderRow:
 
     def flush(self):
         if self.pending is not None:
-            self.on_change(self.pending)
-            self.pending = None
+            value, self.pending = self.pending, None
+            self.on_change(value)
         return False
 
     def set(self, value):
@@ -153,6 +155,9 @@ class DisplayPopup(Popup):
         if output is None:
             raise RuntimeError("No active display for brightness control")
         self.output_name = output["name"]
+        self.main = output["main_output"]
+        self.is_main = self.output_name == self.main
+        self.follow_buttons = {}
         self.laptop = brightness.internal(self.output_name)
         super().__init__("DISPLAY", "%", "display-popup", click_to_close=False)
         monitor = monitor_for(self.get_display(), output["rect"])
@@ -163,25 +168,31 @@ class DisplayPopup(Popup):
         add_css(EXTRA_CSS)
         self.card.set_size_request(340, -1)
 
-        reset = css_classes(Gtk.Button(label="Reset", tooltip_text="Default picture settings"),
-                            "icon", "small")
-        reset.connect("clicked", lambda *_: self.apply_preset({}))
+        if self.is_main:
+            reset = css_classes(Gtk.Button(label="Reset", tooltip_text="Default picture settings"),
+                                "icon", "small")
+            reset.connect("clicked", lambda *_: self.apply_preset({}))
+        else:
+            reset = css_classes(Gtk.Button(label="Use main",
+                                tooltip_text=f"Restore all settings from {self.main}, including brightness"),
+                                "icon", "small")
+            reset.connect("clicked", lambda *_: self.follow(self.follow_buttons))
+            self.reset_all = reset
         close = css_classes(Gtk.Button(label="✕", tooltip_text="Close (Esc)"), "icon")
         close.connect("clicked", lambda *_: self.close_popup())
         self.header.pack_start(reset, False, False, 0)
         self.header.pack_start(close, False, False, 0)
 
         # Backlight.
-        self.section("This screen")
+        self.section("Main screen" if self.is_main else f"Defaults from {self.main}")
         self.bright = SliderRow(self.card, "Brightness",
                                 "Laptop backlight" if self.laptop else "Software dimming",
                                 1 if self.laptop else brightness.MIN_EXTERNAL, 100, 1,
                                 lambda v: f"{v:.0f}%", self.set_backlight)
-        self.on_close(self.bright.flush)
+        self.sliders = {"brightness": self.bright}
 
         # Picture (gamma ramp).
-        self.section("Picture · all screens")
-        self.state = load_state()
+        self.section("Picture")
         self.rows = {}
         for key, (name, desc, lo, hi, step, _default, mark, fmt) in PICTURE.items():
             self.rows[key] = SliderRow(self.card, name, desc, lo, hi, step, fmt,
@@ -193,10 +204,17 @@ class DisplayPopup(Popup):
                                    "row-name"), True, True, 0)
         self.invert = Gtk.Switch(valign=Gtk.Align.CENTER)
         self.invert_handler = self.invert.connect("notify::active", self.on_invert)
+        if not self.is_main:
+            inv.pack_start(self.follow_button("invert"), False, False, 0)
         inv.pack_start(self.invert, False, False, 0)
         self.card.pack_start(inv, False, False, 0)
 
         self.build_night_light()
+        self.sliders.update(self.rows)
+        for key, row in self.sliders.items():
+            self.on_close(row.flush)
+            if not self.is_main:
+                row.grid.attach(self.follow_button(key), 1, 0, 1, 2)
 
         # Presets.
         self.section("Presets")
@@ -229,14 +247,13 @@ class DisplayPopup(Popup):
         GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
         self.connect("key-press-event", self.on_key)
 
-        self.show_state()
-        if not self.laptop or self.state != defaults():
+        self.refresh(output)
+        if not self.laptop or self.state["auto"] or self.picture_summary():
             try:
                 brightness.ensure_gammad()
             except OSError as e:
                 self.error.set_text(str(e))
                 self.error.show()
-        self.refresh()
         self.timeout_add(1000, self.refresh)
 
     def on_key(self, _w, event):
@@ -248,18 +265,28 @@ class DisplayPopup(Popup):
 
     def set_backlight(self, pct):
         try:
-            brightness.adjust(self.output_name, value=pct)
+            brightness.adjust(self.output_name, value=pct, main=self.main)
         except (OSError, subprocess.SubprocessError) as e:
             self.bright.desc.set_text(str(e))
             return
-        self.total.set_text(f"{pct:.0f}")
+        self.refresh()
 
-    def refresh(self):
-        output = brightness.active_output(self.output_name)
-        if not output:
+    def refresh(self, output=None):
+        if self.closed:
+            return False
+        output = output or brightness.active_output(self.output_name)
+        if not output or output["main_output"] != self.main:
             self.close_popup()
             return False
-        pct = brightness.percent(self.output_name)
+        saved = brightness.state_values()
+        self.state = load_state(self.output_name, saved)
+        self.show_state()
+        if not self.is_main:
+            for key, button in self.follow_buttons.items():
+                button.set_visible(f"{key}.{self.output_name}" in saved)
+            self.reset_all.set_sensitive(any(b.get_visible() for b in self.follow_buttons.values()))
+        pct = (brightness.backlight_percent() if self.laptop
+               else brightness.external_percent(saved, self.output_name))
         self.bright.scale.set_sensitive(pct is not None)
         if pct is None:
             self.total.set_text("—")
@@ -285,18 +312,30 @@ class DisplayPopup(Popup):
             return "adjusted"
         return ""
 
+    def follow_button(self, key):
+        button = css_classes(Gtk.Button(label="↶ Main", tooltip_text=f"Use {self.main} for this setting"),
+                             "small", "icon")
+        button.set_no_show_all(True)
+        button.connect("clicked", lambda *_: self.follow([key]))
+        self.follow_buttons[key] = button
+        return button
+
+    def follow(self, keys):
+        for key in keys:
+            if key in self.sliders:
+                self.sliders[key].pending = None
+        self.save(dict.fromkeys(keys))
+
     def set_picture(self, key, value):
-        self.state[key] = value
-        self.save()
+        self.save({key: value})
 
     def on_invert(self, switch, _param):
-        self.state["invert"] = int(switch.get_active())
-        self.save()
+        self.save({"invert": int(switch.get_active())})
 
     def apply_preset(self, values):
-        self.state = defaults() | values | {"auto": self.state["auto"]}
-        self.show_state()
-        self.save()
+        for key in PICTURE:
+            self.rows[key].pending = None
+        self.save(picture_only(defaults()) | values)
 
     def show_state(self):
         for key, row in self.rows.items():
@@ -315,14 +354,13 @@ class DisplayPopup(Popup):
             else:
                 ctx.remove_class("primary")
 
-    def save(self):
+    def save(self, changes):
         try:
-            brightness.update_state(lambda _: self.state)
+            brightness.save_settings(self.output_name, self.main, changes)
         except OSError as e:
             self.error.set_text(str(e))
             self.error.show()
             return
-        self.show_state()
         self.refresh()
 
     def show_status(self):
@@ -337,7 +375,7 @@ class DisplayPopup(Popup):
         self.show_night_status(status)
         if not GAMMAD.exists():
             return  # error already shown by ensure_gammad
-        if status.get("failed", "0") != "0":
+        if status.get(f"failed.{self.output_name}", status.get("failed", "0")) != "0":
             self.error.set_text("Another app (gammastep, wlsunset…) controls the screen colours; "
                                 "close it to use the picture settings.")
             self.error.show()
@@ -349,7 +387,7 @@ class DisplayPopup(Popup):
     # ----- night light (gammastep schedule) --------------------------------------------
 
     def build_night_light(self):
-        self.section("Night light · all screens")
+        self.section("Night light")
         row = Gtk.Grid(column_spacing=8, row_spacing=1)
         row.set_margin_top(8)
         row.attach(css_classes(Gtk.Label(label="Follow gammastep schedule", xalign=0,
@@ -358,41 +396,44 @@ class DisplayPopup(Popup):
         row.attach(self.night_desc, 0, 1, 1, 1)
         self.auto = Gtk.Switch(valign=Gtk.Align.CENTER)
         self.auto_handler = self.auto.connect("notify::active", self.on_auto)
-        row.attach(self.auto, 1, 0, 1, 2)
+        if not self.is_main:
+            row.attach(self.follow_button("auto"), 1, 0, 1, 2)
+        row.attach(self.auto, 2, 0, 1, 2)
         self.card.pack_start(row, False, False, 0)
 
-        general = read_gammastep()["general"] if read_gammastep().has_section("general") else {}
-        fmt = lambda v: f"{v:.0f}K"  # noqa: E731
-        self.day = SliderRow(self.card, "Day", "", 2500, 6500, 50, fmt,
-                             lambda v: self.set_gammastep("temp-day", v), 6500)
-        self.night = SliderRow(self.card, "Night", "", 2500, 6500, 50, fmt,
-                               lambda v: self.set_gammastep("temp-night", v), 6500)
-        self.day.set(float(general.get("temp-day", 6500)))
-        self.night.set(float(general.get("temp-night", 4500)))
+        for key, label in (("temp-day", "Day"), ("temp-night", "Night")):
+            self.rows[key] = SliderRow(self.card, label, "", 2500, 6500, 50, lambda v: f"{v:.0f}K",
+                                       lambda v, k=key: self.set_gammastep(k, v), 6500)
         ini = read_gammastep()
         lat, lon = ini.get("manual", "lat", fallback=None), ini.get("manual", "lon", fallback=None)
         place = f"{float(lat):.2f}, {float(lon):.2f}" if lat and lon else "location from geoclue"
-        self.day.desc.set_text(f"Sunset/sunrise at {place}")
-        self.night.desc.set_text("Warmth after dusk")
+        self.rows["temp-day"].desc.set_text(f"Sunset/sunrise at {place}")
+        self.rows["temp-night"].desc.set_text("Warmth after dusk")
 
     def on_auto(self, switch, _param):
-        self.state["auto"] = int(switch.get_active())
-        self.save()
+        self.save({"auto": int(switch.get_active())})
 
     def set_gammastep(self, key, value):
-        write_gammastep(key, value)
-        pid = gammad_pid()
-        if pid and self.state["auto"]:
-            os.kill(pid, signal.SIGUSR1)
-            self.timeout_add(300, lambda: self.refresh() and False)
+        if not self.is_main:
+            self.save({key: int(value)})
+            return
+        try:
+            write_gammastep(key, value)
+            brightness.ensure_gammad(reload=True)
+        except OSError as e:
+            self.error.set_text(str(e))
+            self.error.show()
 
     def show_night_status(self, status):
+        schedule = status.get(f"schedule.{self.output_name}")
+        temp = status.get(f"temp.{self.output_name}")
+        period = status.get(f"period.{self.output_name}", "")
         if not self.state["auto"]:
             self.night_desc.set_text("Off — Warmth slider sets colour temperature")
-        elif status.get("schedule") == "ok":
-            self.night_desc.set_text(f"{status.get('period', '')} · {status.get('temp')}K now")
-            self.rows["temperature"].value.set_text(f"{status.get('temp')}K")
-        elif status.get("schedule") == "error":
+        elif schedule == "ok":
+            self.night_desc.set_text(f"{period} · {temp}K now")
+            self.rows["temperature"].value.set_text(f"{temp}K")
+        elif schedule == "error":
             self.night_desc.set_text("Couldn't read gammastep schedule")
         else:
             self.night_desc.set_text("Starting…")
@@ -400,7 +441,7 @@ class DisplayPopup(Popup):
     def stop_gammastep(self):
         fire("sh", "-c", "systemctl --user stop gammastep; pkill -x gammastep")
         # Let gammad grab the screen colours again once gammastep has gone.
-        self.timeout_add(800, lambda: self.save() and False)
+        self.timeout_add(800, lambda: brightness.ensure_gammad(reload=True))
 
 
 if __name__ == "__main__":

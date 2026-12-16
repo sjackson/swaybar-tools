@@ -16,6 +16,7 @@ class BrightnessTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, XDG_RUNTIME_DIR=directory))
         self.state = Path(directory) / "display-state"
         self.enterContext(patch.object(brightness, "STATE", self.state))
+        self.backlight = self.enterContext(patch.object(brightness, "backlight_percent", return_value=None))
         self.gamma = self.enterContext(patch.object(brightness, "ensure_gammad"))
         self.run_cmd = self.enterContext(patch.object(brightness.subprocess, "run"))
 
@@ -40,6 +41,53 @@ class BrightnessTests(unittest.TestCase):
                          {"auto": 1, "dim": 1, "brightness.HDMI-A-1": 71, "brightness.DP-1": 95})
         self.gamma.assert_called_with(reload=True)
         self.run_cmd.assert_not_called()
+
+    def test_inherited_brightness_tracks_hardware_until_adjusted_or_restored(self):
+        self.backlight.return_value = 45
+        self.assertEqual(brightness.percent("DP-1"), 45)
+        brightness.adjust("DP-1", step=-5, main="eDP-1")
+        self.backlight.return_value = 63
+        self.assertEqual(brightness.percent("DP-1"), 40)
+        self.assertEqual(brightness.percent("HDMI-A-1"), 63)
+        brightness.save_settings("DP-1", "eDP-1", {"brightness": None})
+        self.assertEqual(brightness.percent("DP-1"), 63)
+        self.backlight.return_value = 1
+        self.assertEqual(brightness.percent("DP-1"), 10)
+        self.run_cmd.assert_not_called()
+
+    def test_sparse_overrides_and_explicit_false_survive_main_changes(self):
+        self.state.write_text("gamma=1.1\ninvert=1\nbrightness.HDMI-A-1=70\n")
+        base = {"gamma": 1, "contrast": 1, "auto": 0, "invert": 0,
+                "temp-day": 6500, "temp-night": 3500}
+        main, other = "eDP-1", "HDMI-A-1"
+        overrides = {"gamma": 1.1, "invert": 0, "auto": 0, "temp-night": 3100}
+        brightness.save_settings(other, main, overrides)
+        brightness.save_settings(main, main, {"gamma": 1.3, "contrast": 1.2, "auto": 1})
+        values = brightness.state_values()
+        expected = base | {"gamma": 1.3, "contrast": 1.2, "invert": 1, "auto": 1}
+        self.assertEqual(brightness.settings(values, main, base), expected)
+        self.assertEqual(brightness.settings(values, "DP-1", base), expected)
+        self.assertEqual(brightness.settings(values, other, base), expected | overrides)
+        self.assertNotIn("contrast.HDMI-A-1", values)
+        brightness.save_settings(other, main, {"auto": None})
+        self.assertEqual(brightness.settings(brightness.state_values(), other, base),
+                         expected | overrides | {"auto": 1})
+        self.assertEqual(brightness.percent(other), 70)
+        brightness.save_settings(other, main, dict.fromkeys(overrides))
+        self.assertEqual(brightness.settings(brightness.state_values(), other, base), expected)
+
+    def test_main_is_independent_of_focus_and_remembered_on_desktop(self):
+        screens = [{"name": "HDMI-A-1", "focused": True, "active": True, "id": 4},
+                   {"name": "DP-1", "active": True, "id": 3}]
+        self.assertEqual(brightness.main_output(screens + [{"name": "eDP-1"}]), "eDP-1")
+        main = brightness.main_output(screens)
+        self.assertEqual(main, "DP-1")
+        brightness.adjust(main, value=60, main=main)
+        self.assertEqual(brightness.main_output(screens[:1]), main)
+        self.assertEqual(brightness.percent("HDMI-A-1"), 60)
+        brightness.adjust("HDMI-A-1", step=5, main=main)
+        self.assertEqual(brightness.percent("HDMI-A-1"), 65)
+        self.assertEqual(brightness.percent(main), 60)
 
     def test_wheel_limits(self):
         brightness.adjust("HDMI-A-1", step=-120)

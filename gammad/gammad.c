@@ -5,6 +5,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <math.h>
+#include <glob.h>
+#include <time.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -28,14 +30,15 @@ struct settings {
     double dim;          // 0.3 .. 1.0, 1 = unchanged
     int invert;
     int autotemp;        // follow gammastep's day/night schedule instead of temperature
+    int day, night;
 };
 
 // gammastep schedule, from `gammastep -p` (print mode, never touches the screen).
-static struct {
-    int ok;
+struct schedule {
+    int ok, day, night;
     double temperature, brightness;
     char period[64];
-} sched;
+};
 
 struct output {
     struct wl_output *wl;
@@ -43,6 +46,9 @@ struct output {
     uint32_t name;
     char connector[64];
     double brightness;   // per-output multiplier, independent of picture presets
+    int follow_backlight;
+    struct settings settings;
+    struct schedule schedule;
     uint32_t size;
     int failed;
     struct output *next;
@@ -50,45 +56,114 @@ struct output {
 
 static struct zwlr_gamma_control_manager_v1 *manager;
 static struct output *outputs;
-static struct settings cur = {1, 1, 6500, 1, 0, 0};
+static int reload = 1;
 static char state_path[512], status_path[512], gammastep_config[512];
 
 static double clamp(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static void load_settings(void) {
-    struct settings s = {1, 1, 6500, 1, 0, 0};
-    for (struct output *o = outputs; o; o = o->next) o->brightness = 1;
-    FILE *f = fopen(state_path, "r");
-    if (f) {
-        char line[256], key[96];
-        double val;
-        while (fgets(line, sizeof line, f)) {
-            if (sscanf(line, " %95[^=]=%lf", key, &val) != 2 || !isfinite(val)) continue;
-            if (!strcmp(key, "contrast")) s.contrast = val;
-            else if (!strcmp(key, "gamma")) s.gamma = val;
-            else if (!strcmp(key, "temperature")) s.temperature = val;
-            else if (!strcmp(key, "dim")) s.dim = val;
-            else if (!strcmp(key, "invert")) s.invert = val != 0;
-            else if (!strcmp(key, "auto")) s.autotemp = val != 0;
-            else if (!strncmp(key, "brightness.", 11)) {
-                for (struct output *o = outputs; o; o = o->next)
-                    if (*o->connector && !strcmp(key + 11, o->connector))
-                        o->brightness = clamp(val, 10, 100) / 100;
-            }
-        }
-        fclose(f);
+static int internal(const char *name) {
+    return !strncmp(name, "eDP-", 4) || !strncmp(name, "LVDS-", 5) || !strncmp(name, "DSI-", 4);
+}
+
+static int panel_value(const char *panel, const char *property) {
+    char path[512];
+    if (snprintf(path, sizeof path, "%s/%s", panel, property) >= (int)sizeof path) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int value;
+    if (fscanf(f, "%d", &value) != 1) value = -1;
+    fclose(f);
+    return value;
+}
+
+// Match brightness.py, including changes from brightness keys outside the bar.
+static double backlight(void) {
+    glob_t paths = {0};
+    double value = 100;
+    if (glob("/sys/class/backlight/*", 0, NULL, &paths) == 0) {
+        int current = panel_value(paths.gl_pathv[0], "brightness");
+        int max = panel_value(paths.gl_pathv[0], "max_brightness");
+        if (current >= 0 && max > 0) value = nearbyint(100.0 * current / max);
     }
-    // Clamp so a bad file can never black out the screen.
-    s.contrast = clamp(s.contrast, 0.5, 1.5);
-    s.gamma = clamp(s.gamma, 0.5, 2.0);
-    s.temperature = clamp(s.temperature, 1500, 6500);
-    s.dim = clamp(s.dim, 0.3, 1.0);
-    cur = s;
+    globfree(&paths);
+    return clamp(value, 10, 100) / 100;
+}
+
+static void set_value(struct settings *s, const char *key, double val) {
+    if (!strcmp(key, "contrast")) s->contrast = clamp(val, 0.5, 1.5);
+    else if (!strcmp(key, "gamma")) s->gamma = clamp(val, 0.5, 2.0);
+    else if (!strcmp(key, "temperature")) s->temperature = clamp(val, 1500, 6500);
+    else if (!strcmp(key, "dim")) s->dim = clamp(val, 0.3, 1.0);
+    else if (!strcmp(key, "invert")) s->invert = val != 0;
+    else if (!strcmp(key, "auto")) s->autotemp = val != 0;
+    else if (!strcmp(key, "temp-day")) s->day = clamp(val, 1500, 6500);
+    else if (!strcmp(key, "temp-night")) s->night = clamp(val, 1500, 6500);
+}
+
+// An output may override just one endpoint of the shared gammastep schedule.
+static void read_temperatures(struct settings *s) {
+    FILE *f = fopen(gammastep_config, "r");
+    if (!f) return;
+    char line[256], key[96];
+    int general = 0;
+    double val;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, " [%95[^]]", key) == 1) general = !strcmp(key, "general");
+        else if (general && sscanf(line, " %95[^= \t] = %lf", key, &val) == 2 && isfinite(val)) {
+            if (!strcmp(key, "temp-day") || !strcmp(key, "temp-night")) set_value(s, key, val);
+        }
+    }
+    fclose(f);
+}
+
+static void load_settings(void) {
+    struct settings base = {1, 1, 6500, 1, 0, 0, 6500, 4500};
+    read_temperatures(&base);
+    char line[256], key[96], main[64] = "";
+    double val, main_level = 1;
+    FILE *f = fopen(state_path, "r");
+    // Two passes over the same snapshot so key order never affects inheritance.
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, " %95[^=]=%lf", key, &val) != 2 || !isfinite(val)) continue;
+        if (!strncmp(key, "main.", 5) && strlen(key + 5) < sizeof main) strcpy(main, key + 5);
+        else set_value(&base, key, val);
+    }
+    for (struct output *o = outputs; o; o = o->next) {
+        o->settings = base;
+        o->brightness = 0; // unset
+        o->follow_backlight = 0;
+    }
+    if (f) rewind(f);
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, " %95[^=]=%lf", key, &val) != 2 || !isfinite(val)) continue;
+        char *connector = strchr(key, '.');
+        if (!connector) continue;
+        *connector++ = 0;
+        if (!strcmp(key, "brightness") && !strcmp(connector, main))
+            main_level = clamp(val, 10, 100) / 100;
+        for (struct output *o = outputs; o; o = o->next) {
+            if (!*o->connector || strcmp(connector, o->connector)) continue;
+            if (!strcmp(key, "brightness")) o->brightness = clamp(val, 10, 100) / 100;
+            else set_value(&o->settings, key, val);
+        }
+    }
+    if (f) fclose(f);
+    for (struct output *o = outputs; o; o = o->next) {
+        // The laptop already applies brightness in hardware. Never dim it twice.
+        if (!*o->connector || internal(o->connector)) o->brightness = 1;
+        else if (!o->brightness) {
+            o->follow_backlight = !*main;
+            o->brightness = *main ? main_level : backlight();
+        }
+    }
 }
 
 // Ask gammastep what its config.ini schedule wants right now.
-static void read_schedule(void) {
-    sched.ok = 0;
+static void read_schedule(struct output *o) {
+    struct schedule *sched = &o->schedule;
+    *sched = (struct schedule){.day = o->settings.day, .night = o->settings.night};
+    char temps[32];
+    snprintf(temps, sizeof temps, "%d:%d", o->settings.day, o->settings.night);
     double temp = 0, bright = 1;
     char period[64] = "", line[256];
     // Not popen(): the child must not inherit our blocked signals.
@@ -101,7 +176,8 @@ static void read_schedule(void) {
         sigprocmask(SIG_SETMASK, &none, NULL);
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
-        execlp("timeout", "timeout", "5", "gammastep", "-p", "-c", gammastep_config, (char *)NULL);
+        execlp("timeout", "timeout", "5", "gammastep", "-p", "-c", gammastep_config,
+               "-t", temps, (char *)NULL);
         _exit(127);
     }
     close(pipefd[1]);
@@ -119,14 +195,26 @@ static void read_schedule(void) {
     }
     if (p) fclose(p); else close(pipefd[0]);
     waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || temp <= 0) return;
-    sched.ok = 1;
-    sched.temperature = clamp(temp, 1500, 6500);
-    sched.brightness = clamp(bright, 0.3, 1.0);
-    snprintf(sched.period, sizeof sched.period, "%s", period);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        !isfinite(temp) || !isfinite(bright) || temp <= 0) return;
+    sched->ok = 1;
+    sched->temperature = clamp(temp, 1500, 6500);
+    sched->brightness = clamp(bright, 0.3, 1.0);
+    snprintf(sched->period, sizeof sched->period, "%s", period);
 }
 
-static int scheduled(void) { return cur.autotemp && sched.ok; }
+// Query once per distinct pair of temperatures, even with several followers.
+static void read_schedules(int force) {
+    for (struct output *o = outputs; o; o = o->next) {
+        if (!o->settings.autotemp) continue;
+        struct output *p = outputs;
+        while (p != o && (!p->settings.autotemp || p->settings.day != o->settings.day ||
+                          p->settings.night != o->settings.night)) p = p->next;
+        if (p != o) o->schedule = p->schedule;
+        else if (force || !o->schedule.ok || o->schedule.day != o->settings.day ||
+                 o->schedule.night != o->settings.night) read_schedule(o);
+    }
+}
 
 // Blackbody white point, normalised so 6500 K = (1, 1, 1).
 static void white_point(double kelvin, double rgb[3]) {
@@ -153,13 +241,34 @@ static void write_status(void) {
     FILE *f = fdopen(fd, "w");
     if (!f) { close(fd); return; }
     fprintf(f, "held=%d\nfailed=%d\n", held, failed);
-    for (struct output *o = outputs; o; o = o->next)
-        if (*o->connector && o->size && !o->failed)
-            fprintf(f, "brightness.%s=%.0f\n", o->connector, o->brightness * 100);
-    if (cur.autotemp)
-        fprintf(f, "schedule=%s\nperiod=%s\ntemp=%.0f\nbrightness=%.2f\n",
-                sched.ok ? "ok" : "error", sched.period, sched.temperature, sched.brightness);
+    for (struct output *o = outputs; o; o = o->next) {
+        const char *name = o->connector;
+        if (!*name) continue;
+        fprintf(f, "failed.%s=%d\n", name, o->failed);
+        if (o->size && !o->failed)
+            fprintf(f, "brightness.%s=%.0f\n", name, o->brightness * 100);
+        if (o->settings.autotemp)
+            fprintf(f, "schedule.%s=%s\nperiod.%s=%s\ntemp.%s=%.0f\n",
+                    name, o->schedule.ok ? "ok" : "error", name, o->schedule.period,
+                    name, o->schedule.temperature);
+    }
     fclose(f);
+}
+
+static void fill_ramp(const struct output *o, uint16_t *t, size_t n) {
+    const struct settings cur = o->settings;
+    int scheduled = cur.autotemp && o->schedule.ok;
+    double wp[3];
+    white_point(scheduled ? o->schedule.temperature : cur.temperature, wp);
+    double dim = o->brightness * cur.dim * (scheduled ? o->schedule.brightness : 1);
+    for (size_t i = 0; i < n; i++) {
+        double v = n > 1 ? (double)i / (n - 1) : 0;
+        if (cur.invert) v = 1 - v;
+        v = clamp((v - 0.5) * cur.contrast + 0.5, 0, 1);
+        v = pow(v, 1.0 / cur.gamma) * dim;
+        for (int c = 0; c < 3; c++)
+            t[c * n + i] = (uint16_t)(clamp(v * wp[c], 0, 1) * 65535 + 0.5);
+    }
 }
 
 static void apply(struct output *o) {
@@ -169,17 +278,7 @@ static void apply(struct output *o) {
     if (fd < 0 || ftruncate(fd, bytes) < 0) { if (fd >= 0) close(fd); return; }
     uint16_t *t = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (t == MAP_FAILED) { close(fd); return; }
-    double wp[3];
-    white_point(scheduled() ? sched.temperature : cur.temperature, wp);
-    double dim = o->brightness * cur.dim * (scheduled() ? sched.brightness : 1);
-    for (size_t i = 0; i < n; i++) {
-        double v = n > 1 ? (double)i / (n - 1) : 0;
-        if (cur.invert) v = 1 - v;
-        v = clamp((v - 0.5) * cur.contrast + 0.5, 0, 1);
-        v = pow(v, 1.0 / cur.gamma) * dim;
-        for (int c = 0; c < 3; c++)
-            t[c * n + i] = (uint16_t)(clamp(v * wp[c], 0, 1) * 65535 + 0.5);
-    }
+    fill_ramp(o, t, n);
     munmap(t, bytes);
     zwlr_gamma_control_v1_set_gamma(o->ctl, fd);
     close(fd);
@@ -189,6 +288,7 @@ static void gamma_size(void *data, struct zwlr_gamma_control_v1 *ctl, uint32_t s
     (void)ctl;
     struct output *o = data;
     o->size = size;
+    if (reload) return;
     apply(o);
     write_status();
 }
@@ -217,8 +317,7 @@ static int output_event(const void *data, void *proxy, uint32_t opcode,
         struct output *o = wl_proxy_get_user_data(proxy);
         if (strlen(args[0].s) < sizeof o->connector) {
             strcpy(o->connector, args[0].s);
-            load_settings();  // also restore a hot-plugged output
-            if (o->size) { apply(o); write_status(); }
+            reload = 1;  // resolve all newly announced outputs together
         }
     }
     return 0;
@@ -229,7 +328,7 @@ static void global(void *data, struct wl_registry *reg, uint32_t name, const cha
     (void)data;
     if (!strcmp(iface, wl_output_interface.name)) {
         struct output *o = calloc(1, sizeof *o);
-        o->brightness = 1;
+        reload = 1;
         o->wl = wl_registry_bind(reg, name, &wl_output_interface, version >= 4 ? 4 : 1);
         wl_proxy_add_dispatcher((struct wl_proxy *)o->wl, output_event, NULL, o);
         o->name = name;
@@ -282,8 +381,6 @@ int main(void) {
         fprintf(stderr, "gammad: missing or invalid configuration or runtime path\n");
         return 1;
     }
-    load_settings();
-    if (cur.autotemp) read_schedule();
 
     struct wl_display *dpy = wl_display_connect(NULL);
     if (!dpy) { fprintf(stderr, "gammad: no wayland display\n"); return 1; }
@@ -296,22 +393,31 @@ int main(void) {
     int sfd = signalfd(-1, &mask, SFD_CLOEXEC);
 
     struct pollfd fds[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {sfd, POLLIN, 0}};
+    time_t next_schedule = time(NULL) + 60;
     for (;;) {
         while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+        // Coalesce hotplug events. Reuse the schedule during unrelated slider changes.
+        time_t now = time(NULL);
+        if (reload || now >= next_schedule) {
+            load_settings();
+            read_schedules(now >= next_schedule);
+            if (now >= next_schedule) next_schedule = now + 60;
+            for (struct output *o = outputs; o; o = o->next) apply(o);
+            write_status();
+            reload = 0;
+        }
         wl_display_flush(dpy);
-        // Following the schedule: recheck it every minute (smooth enough for dusk/dawn).
-        int ready = poll(fds, 2, cur.autotemp ? 60000 : -1);
+        int follow = 0, automatic = 0;
+        for (struct output *o = outputs; o; o = o->next) {
+            follow |= o->follow_backlight;
+            automatic |= o->settings.autotemp;
+        }
+        int timeout = automatic ? (int)clamp(next_schedule - now, 0, 60) * 1000 : -1;
+        int ready = poll(fds, 2, follow ? 500 : timeout);
         if (ready < 0) {
             wl_display_cancel_read(dpy);
             if (errno == EINTR) continue;
             break;
-        }
-        if (ready == 0) {
-            wl_display_cancel_read(dpy);
-            read_schedule();
-            for (struct output *o = outputs; o; o = o->next) apply(o);
-            write_status();
-            continue;
         }
         if (fds[0].revents & POLLIN) wl_display_read_events(dpy);
         else wl_display_cancel_read(dpy);
@@ -322,14 +428,21 @@ int main(void) {
             struct signalfd_siginfo si;
             if (read(sfd, &si, sizeof si) != sizeof si) continue;
             if (si.ssi_signo != SIGUSR1) break;
-            load_settings();
-            if (cur.autotemp) read_schedule();
+            reload = 1;
+            // Retry outputs another gamma app held before.
             for (struct output *o = outputs; o; o = o->next) {
-                // Retry outputs another gamma app held before.
                 if (o->failed) { o->failed = 0; take_control(o); }
-                else apply(o);
             }
-            write_status();
+        } else if (follow && !ready) {
+            double level = backlight();
+            int changed = 0;
+            for (struct output *o = outputs; o; o = o->next) {
+                if (!o->follow_backlight || o->brightness == level) continue;
+                o->brightness = level;
+                apply(o);
+                changed = 1;
+            }
+            if (changed) write_status();
         }
     }
     unlink(status_path);

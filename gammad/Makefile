@@ -5,3 +5,9 @@ $(PROTO)-client-protocol.h: $(PROTO).xml
 	wayland-scanner client-header $< $@
 $(PROTO)-protocol.c: $(PROTO).xml
 	wayland-scanner private-code $< $@
+
+.PHONY: check
+check: gammad
+	@set -e; testbin=$$(mktemp); trap 'rm -f "$$testbin"' EXIT; \
+	cc -O2 -Wall -Wextra -o "$$testbin" test_gammad.c $(PROTO)-protocol.c -lwayland-client -lm; \
+	"$$testbin"

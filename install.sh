@@ -265,10 +265,10 @@ $(say "Done. Still to do by hand:")
         status_command i3status-rs ~/.config/swaybar/config.toml
     }
 
-    # Restore picture settings from the display popup.
-    exec [ -f ~/.config/swaybar/display-state ] && ~/.config/swaybar/gammad/gammad
+    # Follow the main backlight and restore saved display settings.
+    exec ~/.config/swaybar/gammad/gammad
 
-   For independent brightness on multiple screens, use the per-output bar
+   For independent display settings on multiple screens, use the per-output bar
    example in README.md (step 4). The shared bar above follows focus.
 
    The font names are for Font Awesome 7. If you have another version, list
