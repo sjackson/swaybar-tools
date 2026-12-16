@@ -268,6 +268,9 @@ $(say "Done. Still to do by hand:")
     # Restore picture settings from the display popup.
     exec [ -f ~/.config/swaybar/display-state ] && ~/.config/swaybar/gammad/gammad
 
+   For independent brightness on multiple screens, use the per-output bar
+   example in README.md (step 4). The shared bar above follows focus.
+
    The font names are for Font Awesome 7. If you have another version, list
    its names with: fc-list : family | grep -i awesome
 

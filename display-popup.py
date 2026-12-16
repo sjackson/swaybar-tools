@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Display popup for the swaybar.
 
-Backlight brightness (hardware, via brightnessctl), plus picture settings the
+Per-screen brightness (laptop backlight or external gamma ramp), plus settings the
 panel can't do in hardware: contrast, gamma, colour temperature, extra dimming
 below the lowest backlight level, and invert. Those are applied as a gamma ramp
 by the small gammad daemon (gammad/), which keeps running after the popup
@@ -17,18 +17,16 @@ if __name__ == "__main__":
     popupctl.fast_path("display-popup")  # "toggle": hand the click to popupd before loading GTK
 
 import configparser
-import json
 import os
 import signal
 import subprocess
 from pathlib import Path
 
-from popup_common import GLib, Gtk, GtkLayerShell, Popup, add_css, read, run
+import brightness
+from brightness import GAMMAD, gammad_pid
+from popup_common import Gdk, GLib, Gtk, GtkLayerShell, Popup, add_css, read, run
 from popupctl import runtime_dir
 
-HERE = Path(__file__).resolve().parent
-GAMMAD = HERE / "gammad" / "gammad"
-STATE = HERE / "display-state"
 GAMMASTEP_INI = Path.home() / ".config" / "gammastep" / "config.ini"
 
 # key: (label, description, min, max, step, default, mark, format)
@@ -89,34 +87,17 @@ def write_gammastep(key, value):
 
 def load_state():
     state = defaults()
-    for line in (read(STATE) or "").splitlines():
-        key, _, val = line.partition("=")
-        if key.strip() in state:
-            try:
-                state[key.strip()] = float(val)
-            except ValueError:
-                pass
-    return state
+    saved = brightness.state_values()
+    return {k: saved.get(k, v) for k, v in state.items()}
 
 
-def backlight():
-    """(percent, device) from brightnessctl, or (None, None) without a backlight."""
-    try:
-        out = subprocess.run(["brightnessctl", "-m", "-c", "backlight"], capture_output=True,
-                             text=True, timeout=2).stdout.strip().splitlines()
-        dev, _cls, _cur, pct, _max = out[0].split(",")
-        return int(pct.rstrip("%")), dev
-    except (subprocess.TimeoutExpired, OSError, IndexError, ValueError):
-        return None, None
-
-
-def gammad_pid():
-    try:
-        out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "gammad"],
-                             capture_output=True, text=True, timeout=2).stdout.split()
-        return int(out[0]) if out else None
-    except (subprocess.TimeoutExpired, ValueError):
-        return None
+def monitor_for(display, rect):
+    for i in range(display.get_n_monitors()):
+        monitor = display.get_monitor(i)
+        geometry = monitor.get_geometry()
+        if all(getattr(geometry, key) == rect[key] for key in ("x", "y", "width", "height")):
+            return monitor
+    return None
 
 
 class SliderRow:
@@ -167,8 +148,18 @@ class SliderRow:
 
 
 class DisplayPopup(Popup):
-    def __init__(self):
+    def __init__(self, output_name=None):
+        output = brightness.active_output(output_name)
+        if output is None:
+            raise RuntimeError("No active display for brightness control")
+        self.output_name = output["name"]
+        self.laptop = brightness.internal(self.output_name)
         super().__init__("DISPLAY", "%", "display-popup", click_to_close=False)
+        monitor = monitor_for(self.get_display(), output["rect"])
+        if monitor is None:
+            raise RuntimeError(f"Cannot locate {self.output_name} in GTK")
+        GtkLayerShell.set_monitor(self, monitor)
+        self.workspace = output.get("current_workspace")
         add_css(EXTRA_CSS)
         self.card.set_size_request(340, -1)
 
@@ -181,12 +172,15 @@ class DisplayPopup(Popup):
         self.header.pack_start(close, False, False, 0)
 
         # Backlight.
-        self.section("Backlight")
-        self.bright = SliderRow(self.card, "Brightness", "", 1, 100, 1, lambda v: f"{v:.0f}%",
-                                self.set_backlight)
+        self.section("This screen")
+        self.bright = SliderRow(self.card, "Brightness",
+                                "Laptop backlight" if self.laptop else "Software dimming",
+                                1 if self.laptop else brightness.MIN_EXTERNAL, 100, 1,
+                                lambda v: f"{v:.0f}%", self.set_backlight)
+        self.on_close(self.bright.flush)
 
         # Picture (gamma ramp).
-        self.section("Picture")
+        self.section("Picture · all screens")
         self.state = load_state()
         self.rows = {}
         for key, (name, desc, lo, hi, step, _default, mark, fmt) in PICTURE.items():
@@ -236,13 +230,16 @@ class DisplayPopup(Popup):
         self.connect("key-press-event", self.on_key)
 
         self.show_state()
-        if self.state != defaults():
-            self.ensure_gammad()
+        if not self.laptop or self.state != defaults():
+            try:
+                brightness.ensure_gammad()
+            except OSError as e:
+                self.error.set_text(str(e))
+                self.error.show()
         self.refresh()
         self.timeout_add(1000, self.refresh)
 
     def on_key(self, _w, event):
-        from gi.repository import Gdk
         if event.keyval == Gdk.KEY_Escape:
             self.close_popup()
         return False
@@ -250,37 +247,34 @@ class DisplayPopup(Popup):
     # ----- backlight ------------------------------------------------------------------
 
     def set_backlight(self, pct):
-        fire("brightnessctl", "-q", "-c", "backlight", "set", f"{pct:.0f}%")
+        try:
+            brightness.adjust(self.output_name, value=pct)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.bright.desc.set_text(str(e))
+            return
         self.total.set_text(f"{pct:.0f}")
 
     def refresh(self):
-        pct, dev = backlight()
-        outputs = self.outputs()
+        output = brightness.active_output(self.output_name)
+        if not output:
+            self.close_popup()
+            return False
+        pct = brightness.percent(self.output_name)
+        self.bright.scale.set_sensitive(pct is not None)
         if pct is None:
             self.total.set_text("—")
+            self.bright.desc.set_text("No backlight found")
         else:
             self.total.set_text(str(pct))
             self.bright.set(pct)
-        self.bright.desc.set_text(dev or "No backlight found")
-        self.source.set_text(" · ".join(filter(None, (*outputs, self.picture_summary()))))
+        mode = output.get("current_mode") or {}
+        details = [self.output_name, output.get("model")]
+        if mode:
+            details.append(f"{mode['width']}×{mode['height']} {mode['refresh'] / 1000:.0f} Hz")
+        details.append(self.picture_summary())
+        self.source.set_text(" · ".join(filter(None, details)))
         self.show_status()
         return True
-
-    def outputs(self):
-        try:
-            out = subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], capture_output=True,
-                                 text=True, timeout=2).stdout
-            items = []
-            for o in json.loads(out or "[]"):
-                if not o.get("active"):
-                    continue
-                mode = o.get("current_mode") or {}
-                res = f"{mode.get('width')}×{mode.get('height')}" if mode else ""
-                hz = f"{mode.get('refresh', 0) / 1000:.0f} Hz" if mode else ""
-                items.append(" ".join(filter(None, (o["name"], res, hz))))
-            return items
-        except (subprocess.TimeoutExpired, json.JSONDecodeError):
-            return []
 
     # ----- picture settings ---------------------------------------------------------
 
@@ -322,24 +316,14 @@ class DisplayPopup(Popup):
                 ctx.remove_class("primary")
 
     def save(self):
-        STATE.write_text("".join(f"{k}={v:g}\n" for k, v in self.state.items()))
-        pid = gammad_pid()
-        if pid:
-            os.kill(pid, signal.SIGUSR1)
-        else:
-            self.ensure_gammad()
-        self.show_state()
-        self.refresh()
-
-    def ensure_gammad(self):
-        if gammad_pid():
-            return
-        if not GAMMAD.exists():
-            self.error.set_text(f"gammad not built — run: make -C {GAMMAD.parent}")
+        try:
+            brightness.update_state(lambda _: self.state)
+        except OSError as e:
+            self.error.set_text(str(e))
             self.error.show()
             return
-        subprocess.Popen([str(GAMMAD)], start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.show_state()
+        self.refresh()
 
     def show_status(self):
         try:
@@ -365,7 +349,7 @@ class DisplayPopup(Popup):
     # ----- night light (gammastep schedule) --------------------------------------------
 
     def build_night_light(self):
-        self.section("Night light")
+        self.section("Night light · all screens")
         row = Gtk.Grid(column_spacing=8, row_spacing=1)
         row.set_margin_top(8)
         row.attach(css_classes(Gtk.Label(label="Follow gammastep schedule", xalign=0,

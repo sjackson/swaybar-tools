@@ -41,6 +41,8 @@ struct output {
     struct wl_output *wl;
     struct zwlr_gamma_control_v1 *ctl;
     uint32_t name;
+    char connector[64];
+    double brightness;   // per-output multiplier, independent of picture presets
     uint32_t size;
     int failed;
     struct output *next;
@@ -55,17 +57,24 @@ static double clamp(double v, double lo, double hi) { return v < lo ? lo : v > h
 
 static void load_settings(void) {
     struct settings s = {1, 1, 6500, 1, 0, 0};
+    for (struct output *o = outputs; o; o = o->next) o->brightness = 1;
     FILE *f = fopen(state_path, "r");
     if (f) {
-        char key[64];
+        char line[256], key[96];
         double val;
-        while (fscanf(f, " %63[^=]=%lf", key, &val) == 2) {
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, " %95[^=]=%lf", key, &val) != 2 || !isfinite(val)) continue;
             if (!strcmp(key, "contrast")) s.contrast = val;
             else if (!strcmp(key, "gamma")) s.gamma = val;
             else if (!strcmp(key, "temperature")) s.temperature = val;
             else if (!strcmp(key, "dim")) s.dim = val;
             else if (!strcmp(key, "invert")) s.invert = val != 0;
             else if (!strcmp(key, "auto")) s.autotemp = val != 0;
+            else if (!strncmp(key, "brightness.", 11)) {
+                for (struct output *o = outputs; o; o = o->next)
+                    if (*o->connector && !strcmp(key + 11, o->connector))
+                        o->brightness = clamp(val, 10, 100) / 100;
+            }
         }
         fclose(f);
     }
@@ -144,6 +153,9 @@ static void write_status(void) {
     FILE *f = fdopen(fd, "w");
     if (!f) { close(fd); return; }
     fprintf(f, "held=%d\nfailed=%d\n", held, failed);
+    for (struct output *o = outputs; o; o = o->next)
+        if (*o->connector && o->size && !o->failed)
+            fprintf(f, "brightness.%s=%.0f\n", o->connector, o->brightness * 100);
     if (cur.autotemp)
         fprintf(f, "schedule=%s\nperiod=%s\ntemp=%.0f\nbrightness=%.2f\n",
                 sched.ok ? "ok" : "error", sched.period, sched.temperature, sched.brightness);
@@ -159,7 +171,7 @@ static void apply(struct output *o) {
     if (t == MAP_FAILED) { close(fd); return; }
     double wp[3];
     white_point(scheduled() ? sched.temperature : cur.temperature, wp);
-    double dim = cur.dim * (scheduled() ? sched.brightness : 1);
+    double dim = o->brightness * cur.dim * (scheduled() ? sched.brightness : 1);
     for (size_t i = 0; i < n; i++) {
         double v = n > 1 ? (double)i / (n - 1) : 0;
         if (cur.invert) v = 1 - v;
@@ -197,12 +209,29 @@ static void take_control(struct output *o) {
     zwlr_gamma_control_v1_add_listener(o->ctl, &gamma_listener, o);
 }
 
+// Only the wl_output v4 name event is needed. Ignore mode, scale and geometry.
+static int output_event(const void *data, void *proxy, uint32_t opcode,
+                        const struct wl_message *msg, union wl_argument *args) {
+    (void)data; (void)opcode;
+    if (!strcmp(msg->name, "name")) {
+        struct output *o = wl_proxy_get_user_data(proxy);
+        if (strlen(args[0].s) < sizeof o->connector) {
+            strcpy(o->connector, args[0].s);
+            load_settings();  // also restore a hot-plugged output
+            if (o->size) { apply(o); write_status(); }
+        }
+    }
+    return 0;
+}
+
 static void global(void *data, struct wl_registry *reg, uint32_t name, const char *iface,
                    uint32_t version) {
-    (void)data; (void)version;
+    (void)data;
     if (!strcmp(iface, wl_output_interface.name)) {
         struct output *o = calloc(1, sizeof *o);
-        o->wl = wl_registry_bind(reg, name, &wl_output_interface, 1);
+        o->brightness = 1;
+        o->wl = wl_registry_bind(reg, name, &wl_output_interface, version >= 4 ? 4 : 1);
+        wl_proxy_add_dispatcher((struct wl_proxy *)o->wl, output_event, NULL, o);
         o->name = name;
         o->next = outputs;
         outputs = o;
@@ -219,7 +248,9 @@ static void global_remove(void *data, struct wl_registry *reg, uint32_t name) {
         struct output *o = *p;
         if (o->name != name) continue;
         if (o->ctl) zwlr_gamma_control_v1_destroy(o->ctl);
-        wl_output_destroy(o->wl);
+        if (wl_output_get_version(o->wl) >= WL_OUTPUT_RELEASE_SINCE_VERSION)
+            wl_output_release(o->wl);
+        else wl_output_destroy(o->wl);
         *p = o->next;
         free(o);
         write_status();

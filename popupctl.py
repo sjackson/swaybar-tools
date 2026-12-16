@@ -59,6 +59,8 @@ def main(argv):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     try:
+        if argv == ["toggle", "display-popup"] and os.environ.get("SWAYBAR_OUTPUT"):
+            argv = [*argv, os.environ["SWAYBAR_OUTPUT"]]
         return main_unchecked(runtime_dir(), argv)
     except OSError as e:
         print(f"popupctl: {e}", file=sys.stderr)

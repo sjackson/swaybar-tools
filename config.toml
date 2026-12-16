@@ -123,8 +123,17 @@ cmd = "~/.config/swaybar/clock-popup.py toggle"
  
 
 [[block]]
-block = "backlight"
-format = "$icon $brightness"
+block = "custom"
+command = "exec ~/.config/swaybar/brightness.py watch"
+persistent = true
 [[block.click]]
 button = "left"
 cmd = "~/.config/swaybar/display-popup.py toggle"
+[[block.click]]
+button = "up"
+cmd = "~/.config/swaybar/brightness.py up"
+sync = true
+[[block.click]]
+button = "down"
+cmd = "~/.config/swaybar/brightness.py down"
+sync = true

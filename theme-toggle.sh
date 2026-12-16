@@ -14,10 +14,17 @@ qt5ct_set() {
 
 # $1 = background, $2 = text, $3 = inactive workspace text
 bar_set() {
-    # Live change, no reload needed.
-    swaymsg -q bar bar-0 colors background "$1"
-    swaymsg -q bar bar-0 colors statusline "$2"
-    swaymsg -q bar bar-0 colors inactive_workspace "${1}00" "${1}00" "$3"
+    # Each output can have its own bar. Keep their live colours in sync.
+    local bar
+    while read -r bar; do
+        swaymsg -q bar "$bar" colors background "$1"
+        swaymsg -q bar "$bar" colors statusline "$2"
+        swaymsg -q bar "$bar" colors inactive_workspace "${1}00" "${1}00" "$3"
+    done < <(swaymsg -rt get_bar_config | python3 -c '
+import json, re, sys
+for name in json.load(sys.stdin):
+    if re.fullmatch(r"bar-[A-Za-z0-9_-]+", name):
+        print(name)')
     # Persist in sway config so `swaymsg reload` keeps the mode.
     sed -i -e "s|^\(\s*\)background #.*|\1background $1|" \
            -e "s|^\(\s*\)statusline #.*|\1statusline $2|" \

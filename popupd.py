@@ -61,13 +61,17 @@ def popup_class(name):
     return classes[name]
 
 
-def toggle(name):
+def toggle(name, output=None):
     win = OPEN.get(name)
+    if win is not None and output and output != win.output_name:
+        win.destroy_popup()
+        win = None
     if win is not None:
         win.toggle_visibility()
         return
     try:
-        open_popup(popup_class(name))
+        cls = popup_class(name)
+        open_popup((lambda: cls(output)) if output else cls)
     except Exception:
         traceback.print_exc()
         win = OPEN.get(name)
@@ -97,6 +101,8 @@ def on_connect(_fd, _condition):
             return True
     if len(words) == 2 and words[0] == "toggle" and words[1] in STACK_ORDER:
         toggle(words[1])
+    elif len(words) == 3 and words[:2] == ["toggle", "display-popup"]:
+        toggle(words[1], words[2])
     elif words == ["quit"]:
         quit_daemon()
     elif words:

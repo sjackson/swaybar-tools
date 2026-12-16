@@ -20,7 +20,7 @@ small GTK3 layer-shell windows written in Python.
 | temperature | `temps-popup.py` | CPU package and per-core temperatures, NVMe, WiFi, fan speed, with history graphs |
 | cpu | `cpu-popup.py` | Overall usage graph, a small graph per thread with its clock speed, the busiest processes |
 | time | `clock-popup.py` | Time and date, month calendar with week numbers, world clocks, sunrise/sunset, time sync status, timer and stopwatch |
-| backlight | `display-popup.py` | Brightness, plus contrast, gamma, colour temperature, extra dimming, invert and night light, applied by `gammad` |
+| brightness | `display-popup.py` | Brightness for this screen, plus shared contrast, gamma, colour temperature, extra dimming, invert and night light |
 
 Other scripts the bar uses:
 
@@ -33,6 +33,7 @@ Other scripts the bar uses:
 
 - **Open / close:** click the bar block. Esc or ✕ also closes. The CPU, memory, temps, power and USB cards close when you click anywhere on them.
 - **Sound:** right-click the sound block to mute or unmute audio output.
+- **Brightness:** scroll over the sun to adjust that screen in 5% steps, or click for a slider. The laptop uses `brightnessctl`. External screens use software dimming from 10% to 100% through `gammad`, leaving the monitor's own backlight setting unchanged. Each connector keeps its level across reconnects. Picture presets, Extra dim and Night light affect all screens.
 - **Several at once:** open popups sit side by side under the bar in the same order as their blocks.
 - **Workspaces:** a popup belongs to the workspace you opened it on. It hides when you switch away and comes back when you return. Click its bar block on another workspace to bring it there.
 - **Pin:** the pin button in each popup's header keeps it on every workspace. The icon stands upright when pinned, tilted when not.
@@ -138,21 +139,34 @@ make -C ~/.config/swaybar/gammad
 
 ### 4. Sway config
 
-In `~/.config/sway/config`, point the bar at the config and restore display
-settings at login:
+For separate brightness readings and controls, use one bar per output in
+`~/.config/sway/config`. Match both `output` and `SWAYBAR_OUTPUT` to the name
+from `swaymsg -t get_outputs`. For example, on a laptop with an HDMI monitor:
 
 ```
 bar {
+    id bar-0
+    output eDP-1
     position top
     font pango:DejaVu Sans Mono, Font Awesome 7 Free Solid, Font Awesome 7 Brands, 10
-    status_command i3status-rs ~/.config/swaybar/config.toml
+    status_command env SWAYBAR_OUTPUT=eDP-1 i3status-rs ~/.config/swaybar/config.toml
+}
+
+bar {
+    id bar-hdmi
+    output HDMI-A-1
+    position top
+    font pango:DejaVu Sans Mono, Font Awesome 7 Free Solid, Font Awesome 7 Brands, 10
+    status_command env SWAYBAR_OUTPUT=HDMI-A-1 i3status-rs ~/.config/swaybar/config.toml
 }
 
 # Restore picture settings from the display popup.
 exec [ -f ~/.config/swaybar/display-state ] && ~/.config/swaybar/gammad/gammad
 ```
 
-`theme-toggle.sh` sets the colours of `bar-0`, the default name of the first bar.
+Add a matching bar for any further output. A single shared bar without
+`SWAYBAR_OUTPUT` follows the focused screen. `theme-toggle.sh` updates bars
+whose IDs start with `bar-`.
 
 Then `swaymsg reload`.
 
